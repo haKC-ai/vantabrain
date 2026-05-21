@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Secret scan (gitleaks + trufflehog)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        run: |
+          GL_VERSION="8.30.1"
+          curl -sSL -o /tmp/gl.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GL_VERSION}/gitleaks_${GL_VERSION}_linux_x64.tar.gz"
+          tar xzf /tmp/gl.tgz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/
+
+      - name: Gitleaks (no-git, current tree)
+        run: gitleaks detect --no-git --redact --verbose
+
+      - name: Install trufflehog
+        run: |
+          TH_VERSION="3.95.3"
+          curl -sSL -o /tmp/th.tgz \
+            "https://github.com/trufflesecurity/trufflehog/releases/download/v${TH_VERSION}/trufflehog_${TH_VERSION}_linux_amd64.tar.gz"
+          tar xzf /tmp/th.tgz -C /tmp trufflehog
+          sudo mv /tmp/trufflehog /usr/local/bin/
+
+      - name: Trufflehog (filesystem)
+        run: |
+          set -euo pipefail
+          trufflehog filesystem . --no-update --json --fail > /tmp/th.json
+          if [ -s /tmp/th.json ]; then
+            echo "Trufflehog found findings:"
+            cat /tmp/th.json
+            exit 1
+          fi
+
+  node:
+    name: Node tests (mcp + web)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install MCP deps
+        working-directory: mcp
+        run: npm install --no-audit --no-fund
+
+      - name: Run MCP tests
+        working-directory: mcp
+        run: |
+          node --test test/
+          node --test compress.test.js
+
+      - name: Install web deps
+        working-directory: web
+        run: npm install --no-audit --no-fund
+
+  python:
+    name: Python tests (integrations/jira)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        working-directory: integrations/jira
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[dev]' || pip install -e . pytest
+
+      - name: Run pytest
+        working-directory: integrations/jira
+        run: pytest -v
+
+  vscode:
+    name: VS Code extension build (no publish)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install extension deps
+        working-directory: vscode
+        run: npm install --no-audit --no-fund
+
+      - name: Install vsce
+        run: npm install -g @vscode/vsce
+
+      - name: Package extension
+        working-directory: vscode
+        run: vsce package --no-dependencies --no-git-tag-version
+
+      - name: Verify .vsix produced
+        working-directory: vscode
+        run: ls -la *.vsix

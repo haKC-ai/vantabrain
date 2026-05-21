@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# brain-usage — shell out to ccusage, POST JSON to the VantaBrain web API.
+#
+# Runs ccusage daily --json and ccusage session --json, then pipes both into
+# /api/usage/ingest which upserts into usage_daily + usage_sessions. After
+# ingest, optionally prints a compact leaderboard summary from /api/usage/summary.
+#
+# Usage:
+#   brain-usage                  # ingest + print summary
+#   brain-usage --quiet          # ingest only, no output
+#   brain-usage --summary-only   # skip ingest, just show leaderboard
+#   brain-usage --json           # print raw summary JSON (for machine consumers)
+
+set -u
+
+DASHBOARD_URL="${DASHBOARD_URL:-http://localhost:3300}"
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+MACHINE="$(hostname -s 2>/dev/null || hostname | sed 's/\.local$//')"
+
+QUIET=false
+SUMMARY_ONLY=false
+JSON_OUT=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --quiet) QUIET=true ;;
+    --summary-only) SUMMARY_ONLY=true ;;
+    --json) JSON_OUT=true ;;
+    --help|-h)
+      grep '^#' "$0" | head -15 | sed 's/^# \?//'
+      exit 0
+      ;;
+    *)
+      echo "brain-usage: unknown arg: $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# ── check deps ────────────────────────────────────────────────────────────
+if ! command -v ccusage >/dev/null 2>&1; then
+  echo "brain-usage: ccusage not on PATH. install with: npm i -g ccusage" >&2
+  exit 1
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "brain-usage: jq required" >&2
+  exit 1
+fi
+
+# ── ingest ────────────────────────────────────────────────────────────────
+if [ "$SUMMARY_ONLY" != "true" ]; then
+  [ "$QUIET" = "true" ] || echo "brain-usage: collecting daily + session usage for $MACHINE..." >&2
+
+  DAILY_JSON=$(ccusage daily --json --offline 2>/dev/null)
+  SESSION_JSON=$(ccusage session --json --offline 2>/dev/null)
+
+  if [ -z "$DAILY_JSON" ] || [ -z "$SESSION_JSON" ]; then
+    echo "brain-usage: ccusage returned empty output — is ~/.claude/projects/ populated?" >&2
+    exit 1
+  fi
+
+  # Build the ingest payload. ccusage wraps arrays in {daily:[…]} / {sessions:[…]};
+  # we pass the arrays straight through so the API matches its own schema.
+  PAYLOAD=$(jq -n \
+    --arg machine "$MACHINE" \
+    --argjson daily "$(echo "$DAILY_JSON" | jq '.daily')" \
+    --argjson sessions "$(echo "$SESSION_JSON" | jq '.sessions')" \
+    '{machine_id: $machine, daily: $daily, sessions: $sessions}')
+
+  RESPONSE=$(curl -sf -m 15 -X POST "$DASHBOARD_URL/api/usage/ingest" \
+    -H "Content-Type: application/json" \
+    -d "$PAYLOAD" 2>/dev/null)
+
+  if [ -z "$RESPONSE" ]; then
+    echo "brain-usage: ingest failed — is the web server running at $DASHBOARD_URL?" >&2
+    exit 1
+  fi
+
+  OK=$(echo "$RESPONSE" | jq -r '.ok // false')
+  if [ "$OK" != "true" ]; then
+    echo "brain-usage: ingest error: $(echo "$RESPONSE" | jq -r '.error // "unknown"')" >&2
+    exit 1
+  fi
+
+  DAYS=$(echo "$RESPONSE" | jq -r '.days_ingested // 0')
+  SESSIONS=$(echo "$RESPONSE" | jq -r '.sessions_ingested // 0')
+  COST=$(echo "$RESPONSE" | jq -r '.total_cost_usd // 0')
+  [ "$QUIET" = "true" ] || printf "brain-usage: ingested %s days / %s sessions / \$%.2f on %s\n" "$DAYS" "$SESSIONS" "$COST" "$MACHINE" >&2
+fi
+
+# ── print summary ─────────────────────────────────────────────────────────
+if [ "$QUIET" = "true" ]; then exit 0; fi
+
+SUMMARY=$(curl -sf -m 10 "$DASHBOARD_URL/api/usage/summary" 2>/dev/null)
+if [ -z "$SUMMARY" ]; then
+  echo "brain-usage: could not fetch summary" >&2
+  exit 0
+fi
+
+if [ "$JSON_OUT" = "true" ]; then
+  echo "$SUMMARY" | jq
+  exit 0
+fi
+
+# Pretty print: header, per-machine leaderboard, top 5 sessions, model split
+echo ""
+echo "$SUMMARY" | jq -r '
+  .totals as $t |
+  "  VantaBrain Usage — fleet rollup",
+  "  ─────────────────────────────",
+  "  all time:  $\(($t.all_time_cost // 0) | . * 100 | floor / 100)   \(($t.all_time_tokens // 0)) tokens",
+  "  last 30d:  $\(($t.month_cost    // 0) | . * 100 | floor / 100)",
+  "  last 7d:   $\(($t.week_cost     // 0) | . * 100 | floor / 100)   \(($t.week_tokens  // 0)) tokens",
+  "  machines:  \(($t.machine_count  // 0))",
+  ""
+'
+
+echo "  Per machine (top spend):"
+echo "$SUMMARY" | jq -r '
+  .per_machine[] |
+  "    " + (.machine_id | tostring | .[0:16]) + "        " +
+  "$" + ((.all_time_cost // 0) * 100 | floor / 100 | tostring) +
+  "   week $" + ((.week_cost // 0) * 100 | floor / 100 | tostring) +
+  "   last " + ((.last_day // "?") | tostring)
+' | head -10
+
+echo ""
+echo "  Top sessions by cost:"
+echo "$SUMMARY" | jq -r '
+  .top_sessions[] |
+  "    " + ((.project_path // "?") | tostring | .[0:32]) + "  " +
+  "$" + ((.cost // 0) * 100 | floor / 100 | tostring) + "   " +
+  ((.models_used // []) | join(","))
+' | head -5
+
+echo ""
+echo "  Model breakdown (30d):"
+echo "$SUMMARY" | jq -r '
+  .model_breakdown[] |
+  "    " + (.model | tostring | .[0:32]) +
+  "        $" + ((.cost // 0) * 100 | floor / 100 | tostring)
+' | head -6
+echo ""

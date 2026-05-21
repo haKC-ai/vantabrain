@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# vantabrain — CLI entry point for VantaBrain
+# Delegates to the Ink TUI at $BRAIN_HOME/cli/
+#
+# Usage:
+#   vantabrain                Dashboard
+#   vantabrain auto           Auto sync: scan → enroll → harvest → git sync → start daemon
+#   vantabrain scan           Discover Claude Code installs
+#   vantabrain enroll all     Push config to all projects
+#   vantabrain live start     Start background sync
+#   vantabrain sessions       List active sessions
+#   vantabrain auth           TOTP MFA status
+#   vantabrain web start      Start web dashboard (localhost:3300)
+#   vantabrain web stop       Stop web dashboard + kill rogues
+#   vantabrain web kill       SIGKILL all web server processes
+#   vantabrain web status     Check web dashboard state + rogue detection
+#   vantabrain onboard        Re-run onboard TUI
+
+set -euo pipefail
+
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+CLI_DIR="$BRAIN_HOME/cli"
+
+if [ ! -d "$CLI_DIR" ]; then
+  echo "[err] VantaBrain CLI not found at $CLI_DIR"
+  echo "  Run: curl -fsSL https://raw.githubusercontent.com/haKC-ai/vantabrain/main/install.sh | bash"
+  exit 1
+fi
+
+if [ ! -d "$CLI_DIR/node_modules" ]; then
+  echo "[info] Installing CLI dependencies..."
+  (cd "$CLI_DIR" && npm install --silent 2>/dev/null)
+fi
+
+# Web dashboard subcommand — off by default, explicit start/stop
+if [ "${1:-}" = "web" ]; then
+  shift
+  WEB_DIR="$BRAIN_HOME/web"
+  WEB_PID="$BRAIN_HOME/.live/web.pid"
+  WEB_PORT="${DASHBOARD_PORT:-3300}"
+  WEB_SUB="${1:-status}"
+
+  case "$WEB_SUB" in
+    start)
+      # Kill existing if running
+      if [ -f "$WEB_PID" ] && kill -0 "$(cat "$WEB_PID")" 2>/dev/null; then
+        ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+        ACTUAL_PORT="${ACTUAL_PORT:-$WEB_PORT}"
+        echo "  ✻ Web dashboard already running (PID $(cat "$WEB_PID"))"
+        echo "  → http://localhost:$ACTUAL_PORT"
+        exit 0
+      fi
+      if [ ! -d "$WEB_DIR/node_modules" ]; then
+        echo "  ✻ Installing web dependencies..."
+        (cd "$WEB_DIR" && npm install --silent 2>/dev/null)
+      fi
+      mkdir -p "$(dirname "$WEB_PID")"
+      # Server auto-finds an open port if preferred is taken
+      DASHBOARD_PORT="$WEB_PORT" nohup node "$WEB_DIR/server.js" > "$BRAIN_HOME/.live/web.log" 2>&1 &
+      echo "$!" > "$WEB_PID"
+      sleep 2
+      if kill -0 "$(cat "$WEB_PID")" 2>/dev/null; then
+        # Read actual port from server log (may differ if preferred was taken).
+        # Guarded with `|| true` because under `set -euo pipefail` a non-matching
+        # grep returns 1 → pipefail → triggers set -e and silently kills the
+        # script BEFORE the success echoes. Log may not be flushed yet at this
+        # point; fall back to WEB_PORT.
+        ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+        ACTUAL_PORT="${ACTUAL_PORT:-$WEB_PORT}"
+        echo "  ✻ VantaBrain Dashboard started"
+        echo "  → http://localhost:$ACTUAL_PORT  (PID $(cat "$WEB_PID"))"
+        command -v open >/dev/null 2>&1 && open "http://localhost:$ACTUAL_PORT" 2>/dev/null || true
+      else
+        echo "  ✗ Failed to start web dashboard"
+        cat "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -5
+        rm -f "$WEB_PID"
+        exit 1
+      fi
+      ;;
+    stop)
+      # Kill PID file process
+      if [ -f "$WEB_PID" ] && kill -0 "$(cat "$WEB_PID")" 2>/dev/null; then
+        kill "$(cat "$WEB_PID")" 2>/dev/null
+        echo "  ✓ Killed PID $(cat "$WEB_PID")"
+      fi
+      rm -f "$WEB_PID"
+      # Hunt down any rogue web server processes
+      ROGUES=$(pgrep -f "node.*web/server\.js" 2>/dev/null || true)
+      if [ -n "$ROGUES" ]; then
+        ROGUE_COUNT=$(echo "$ROGUES" | wc -l | tr -d ' ')
+        echo "$ROGUES" | while read -r rpid; do
+          kill "$rpid" 2>/dev/null && echo "  ✓ Killed rogue web server (PID $rpid)" || true
+        done
+        echo "  ✓ Killed $ROGUE_COUNT rogue process(es)"
+      fi
+      # Also check for anything listening on dashboard ports
+      for p in $(seq "$WEB_PORT" $((WEB_PORT + 9))); do
+        LPID=$(lsof -ti :"$p" 2>/dev/null || true)
+        if [ -n "$LPID" ]; then
+          # Only kill if it's a node process (don't kill random things)
+          LNAME=$(ps -p "$LPID" -o comm= 2>/dev/null || true)
+          if [ "$LNAME" = "node" ]; then
+            kill "$LPID" 2>/dev/null && echo "  ✓ Killed node on port $p (PID $LPID)" || true
+          fi
+        fi
+      done
+      echo "  ✓ Web dashboard stopped — all clear"
+      ;;
+    kill)
+      # Nuclear option — kill ALL VantaBrain web processes
+      echo "  ⚠ Hunting all VantaBrain web server processes..."
+      KILLED=0
+      # By process name
+      for rpid in $(pgrep -f "node.*web/server\.js" 2>/dev/null || true); do
+        kill -9 "$rpid" 2>/dev/null && echo "  ✓ SIGKILL PID $rpid" && KILLED=$((KILLED + 1)) || true
+      done
+      for rpid in $(pgrep -f "node.*VantaBrain/web" 2>/dev/null || true); do
+        kill -9 "$rpid" 2>/dev/null && echo "  ✓ SIGKILL PID $rpid" && KILLED=$((KILLED + 1)) || true
+      done
+      # By port
+      for p in $(seq "$WEB_PORT" $((WEB_PORT + 9))); do
+        LPID=$(lsof -ti :"$p" 2>/dev/null || true)
+        if [ -n "$LPID" ]; then
+          kill -9 "$LPID" 2>/dev/null && echo "  ✓ SIGKILL port $p (PID $LPID)" && KILLED=$((KILLED + 1)) || true
+        fi
+      done
+      rm -f "$WEB_PID"
+      echo "  ✓ Killed $KILLED process(es) — ports 3300-3309 clear"
+      ;;
+    status)
+      if [ -f "$WEB_PID" ] && kill -0 "$(cat "$WEB_PID")" 2>/dev/null; then
+        ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+        ACTUAL_PORT="${ACTUAL_PORT:-$WEB_PORT}"
+        echo "  ✻ Web dashboard running"
+        echo "  → http://localhost:$ACTUAL_PORT  (PID $(cat "$WEB_PID"))"
+      else
+        rm -f "$WEB_PID" 2>/dev/null
+        echo "  ○ Web dashboard not running (PID file)"
+      fi
+      # Also report any rogue processes
+      ROGUES=$(pgrep -f "node.*web/server\.js" 2>/dev/null || true)
+      if [ -n "$ROGUES" ]; then
+        echo "  ⚠ Rogue web server processes found:"
+        echo "$ROGUES" | while read -r rpid; do
+          echo "    PID $rpid — $(ps -p "$rpid" -o etime=,command= 2>/dev/null | head -1)"
+        done
+        echo "  Run: vantabrain web kill"
+      fi
+      # Report port usage
+      for p in $(seq "$WEB_PORT" $((WEB_PORT + 9))); do
+        LPID=$(lsof -ti :"$p" 2>/dev/null || true)
+        if [ -n "$LPID" ]; then
+          LNAME=$(ps -p "$LPID" -o comm= 2>/dev/null || true)
+          echo "  Port $p: PID $LPID ($LNAME)"
+        fi
+      done
+      ;;
+    *)
+      echo "Usage: vantabrain web [start|stop|kill|status]"
+      exit 1
+      ;;
+  esac
+  exit 0
+fi
+
+# Auto sync — scan fleet, enroll all, harvest sessions, git sync, start daemon
+if [ "${1:-}" = "auto" ] || [ "${1:-}" = "autosync" ] || [ "${1:-}" = "auto-sync" ]; then
+  FLEET="$BRAIN_HOME/bin/brain-fleet"
+  LIVE="$BRAIN_HOME/bin/brain-live"
+
+  echo ""
+  echo "  ✻ VantaBrain Auto Sync"
+  echo "  ─────────────────────────"
+
+  # Step 1: Scan
+  echo -n "  [1/5] Scanning fleet... "
+  if "$FLEET" scan --local >/dev/null 2>&1; then
+    LOCAL_COUNT=$(python3 -c "import json; d=json.load(open('$BRAIN_HOME/fleet/inventory.json')); print(len(d.get('local',[])))" 2>/dev/null || echo "?")
+    echo "✓ $LOCAL_COUNT projects"
+  else
+    echo "✗ scan failed"
+  fi
+
+  # Step 2: Enroll all
+  echo -n "  [2/5] Enrolling all... "
+  if "$FLEET" enroll all --yes >/dev/null 2>&1; then
+    ENROLLED=$(python3 -c "import json; d=json.load(open('$BRAIN_HOME/fleet/inventory.json')); print(sum(1 for p in d.get('local',[]) if p.get('has_claude_md')))" 2>/dev/null || echo "?")
+    echo "✓ $ENROLLED enrolled"
+  else
+    echo "✗ enroll failed"
+  fi
+
+  # Step 3: Re-scan to update status
+  echo -n "  [3/5] Updating inventory... "
+  "$FLEET" scan --local >/dev/null 2>&1 && echo "✓" || echo "✗"
+
+  # Step 4: Harvest Claude sessions into vault
+  echo -n "  [4/5] Harvesting sessions... "
+  # Use the web API if running, otherwise run brain-live patrol
+  WEB_PID_FILE="$BRAIN_HOME/.live/web.pid"
+  if [ -f "$WEB_PID_FILE" ] && kill -0 "$(cat "$WEB_PID_FILE")" 2>/dev/null; then
+    ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+    ACTUAL_PORT="${ACTUAL_PORT:-3300}"
+    HARVEST=$(curl -s -X POST "http://localhost:$ACTUAL_PORT/api/harvest-sessions" 2>/dev/null)
+    HARVESTED=$(echo "$HARVEST" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('harvested',0))" 2>/dev/null || echo "?")
+    TOTAL=$(echo "$HARVEST" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('total',0))" 2>/dev/null || echo "?")
+    echo "✓ $HARVESTED new ($TOTAL total)"
+  else
+    # Fallback: trigger patrol which includes harvest
+    bash "$LIVE" patrol >/dev/null 2>&1 && echo "✓ (via patrol)" || echo "✗"
+  fi
+
+  # Step 5: Git sync
+  echo -n "  [5/5] Syncing vault... "
+  cd "$BRAIN_HOME" || exit 1
+  git add sessions/ learnings/ projects/ errors/ fleet/inventory.json 2>/dev/null || true
+  if ! git diff --cached --quiet 2>/dev/null; then
+    git commit -m "chore(auto-sync): CLI auto-sync" >/dev/null 2>&1 || true
+    git push >/dev/null 2>&1 && echo "✓ committed + pushed" || echo "✓ committed (push failed)"
+  else
+    echo "✓ no changes"
+  fi
+
+  # Start live daemon if not running
+  LIVE_STATE=$(python3 -c "import json; d=json.load(open('$BRAIN_HOME/.live/state.json')); print(d.get('running',False))" 2>/dev/null || echo "False")
+  if [ "$LIVE_STATE" != "True" ]; then
+    echo -n "  [+] Starting sync daemon... "
+    bash "$LIVE" start >/dev/null 2>&1 && echo "✓" || echo "✗"
+  fi
+
+  echo ""
+  echo "  ✓ Auto sync complete"
+  echo ""
+  exit 0
+fi
+
+# ── VantaBrain Mode: on / off / status ─────────────────────────────────────
+# "on" = daemon + web + auto-sync. Set it and forget it.
+if [ "${1:-}" = "on" ]; then
+  echo ""
+  echo "  ✻ Activating VantaBrain Mode"
+  echo "  ─────────────────────────────"
+
+  # Write mode file FIRST — user intent is independent of service startup.
+  # If auto-sync or web-start hiccups later, mode stays ON so `vantabrain status`
+  # reflects reality (the user asked for ON; services come up best-effort).
+  mkdir -p "$BRAIN_HOME/.live"
+  {
+    echo "on"
+    date -u +"%Y-%m-%dT%H:%M:%SZ"
+  } > "$BRAIN_HOME/.live/mode"
+
+  # Auto sync (scan, enroll, harvest, git sync) — non-fatal if any step fails
+  bash "$0" auto 2>&1 | grep -v '^\s*$' || true
+
+  # Start web dashboard if not running — non-fatal, mode stays ON either way
+  WEB_PID="$BRAIN_HOME/.live/web.pid"
+  if [ -f "$WEB_PID" ] && kill -0 "$(cat "$WEB_PID")" 2>/dev/null; then
+    ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+    echo "  [web] Already running → http://localhost:${ACTUAL_PORT:-3300}"
+  else
+    echo -n "  [web] Starting dashboard... "
+    if bash "$0" web start >/dev/null 2>&1; then
+      ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+      echo "✓ → http://localhost:${ACTUAL_PORT:-3300}"
+    else
+      echo "✗ (mode still ON — run: vantabrain web start)"
+    fi
+  fi
+
+  echo ""
+  echo "  ✻ VantaBrain Mode: ON"
+  echo ""
+  echo "  Daemon:    syncing every 30s (git pull/push)"
+  echo "  Patrol:    every ~5 min (harvest sessions, sync configs, detect stale)"
+  echo "  Web:       http://localhost:${ACTUAL_PORT:-3300}"
+  echo "  Fleet:     $(python3 -c "import json; d=json.load(open('$BRAIN_HOME/fleet/inventory.json')); print(f'{len(d.get(\"local\",[]))} projects, {sum(1 for p in d.get(\"local\",[]) if p.get(\"has_claude_md\"))} enrolled')" 2>/dev/null || echo '?')"
+  echo "  Sessions:  $(python3 -c "import json; d=json.load(open('$BRAIN_HOME/.live/sessions.json')); print(len(d))" 2>/dev/null || echo '0') tracked"
+  echo ""
+  echo "  The brain is watching. Go work."
+  echo ""
+  exit 0
+fi
+
+if [ "${1:-}" = "off" ]; then
+  echo ""
+  echo "  ✻ Deactivating VantaBrain Mode"
+  echo "  ─────────────────────────────────"
+  echo -n "  [daemon] " && bash "$BRAIN_HOME/bin/brain-live" stop 2>&1
+  echo -n "  [web] " && bash "$0" web stop 2>&1 | head -1
+  rm -f "$BRAIN_HOME/.live/mode"
+  echo ""
+  echo "  ✻ VantaBrain Mode: OFF"
+  echo "  Brain is asleep. Data is preserved."
+  echo ""
+  exit 0
+fi
+
+if [ "${1:-}" = "status" ]; then
+  echo ""
+  echo "  ✻ VantaBrain Status"
+  echo "  ─────────────────────"
+
+  # Mode
+  if [ -f "$BRAIN_HOME/.live/mode" ] && head -1 "$BRAIN_HOME/.live/mode" | grep -q "on"; then
+    SINCE=$(tail -1 "$BRAIN_HOME/.live/mode" 2>/dev/null || echo "?")
+    echo "  Mode:      ✓ ON (since $SINCE)"
+  else
+    echo "  Mode:      ○ OFF"
+  fi
+
+  # Daemon
+  DAEMON_STATE=$(python3 -c "import json; d=json.load(open('$BRAIN_HOME/.live/state.json')); running=d.get('running',False); pid=d.get('pid','?'); syncs=d.get('sync_count',0); last=d.get('last_sync','never'); print(f'✓ Running (PID {pid}, {syncs} syncs, last: {last[:16]})')  if running else print('○ Stopped')" 2>/dev/null || echo "? Unknown")
+  echo "  Daemon:    $DAEMON_STATE"
+
+  # Web
+  WEB_PID="$BRAIN_HOME/.live/web.pid"
+  if [ -f "$WEB_PID" ] && kill -0 "$(cat "$WEB_PID")" 2>/dev/null; then
+    ACTUAL_PORT=$(grep -o 'localhost:[0-9]*' "$BRAIN_HOME/.live/web.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+    echo "  Web:       ✓ http://localhost:${ACTUAL_PORT:-3300} (PID $(cat "$WEB_PID"))"
+  else
+    echo "  Web:       ○ Not running"
+  fi
+
+  # Fleet
+  FLEET_INFO=$(python3 -c "
+import json
+d=json.load(open('$BRAIN_HOME/fleet/inventory.json'))
+local=d.get('local',[])
+enrolled=sum(1 for p in local if p.get('has_claude_md'))
+remote=d.get('remote',[])
+reachable=sum(1 for h in remote if h.get('reachable'))
+print(f'{len(local)} local ({enrolled} enrolled) · {len(remote)} remote ({reachable} reachable)')
+" 2>/dev/null || echo "?")
+  echo "  Fleet:     $FLEET_INFO"
+
+  # Sessions
+  SESS_INFO=$(python3 -c "
+import json
+d=json.load(open('$BRAIN_HOME/.live/sessions.json'))
+print(f'{len(d)} tracked')
+" 2>/dev/null || echo "0")
+  echo "  Sessions:  $SESS_INFO"
+
+  # Vault
+  VAULT_INFO=$(python3 -c "
+import os
+brain='$BRAIN_HOME'
+counts={}
+for d in ['sessions','learnings','projects','errors','references']:
+    p=os.path.join(brain,d)
+    if os.path.isdir(p):
+        counts[d]=len([f for f in os.listdir(p) if f.endswith('.md')])
+parts=[f'{v} {k}' for k,v in counts.items() if v>0]
+print(' · '.join(parts) if parts else 'empty')
+" 2>/dev/null || echo "?")
+  echo "  Vault:     $VAULT_INFO"
+
+  # Git
+  GIT_INFO=$(cd "$BRAIN_HOME" && echo "$(git log -1 --format='%h %s (%ar)' 2>/dev/null)")
+  echo "  Last sync: $GIT_INFO"
+
+  echo ""
+  exit 0
+fi
+
+# Commands handled by brain-fleet
+case "${1:-}" in
+  fleet)
+    shift
+    exec "$BRAIN_HOME/bin/brain-fleet" status "$@"
+    ;;
+  harvest)
+    shift
+    exec "$BRAIN_HOME/bin/brain-fleet" harvest "$@"
+    ;;
+  unenroll)
+    shift
+    exec "$BRAIN_HOME/bin/brain-fleet" unenroll "$@"
+    ;;
+  help|--help|-h)
+    exec npx --prefix "$CLI_DIR" tsx "$CLI_DIR/src/cli.tsx" --help
+    ;;
+esac
+
+exec npx --prefix "$CLI_DIR" tsx "$CLI_DIR/src/cli.tsx" "$@"

@@ -1,0 +1,73 @@
+{
+  "mcpServers": {
+    "vantabrain": {
+      "command": "node",
+      "args": ["{{BRAIN_HOME}}/mcp/server.js"],
+      "env": {
+        "BRAIN_VAULT": "{{BRAIN_HOME}}",
+        "HOSTNAME": "{{HOSTNAME}}"
+      }
+    }
+  },
+  "env": {
+    "BRAIN_HOME": "{{BRAIN_HOME}}",
+    "BRAIN_VAULT": "{{BRAIN_HOME}}"
+  },
+  "permissions": {
+    "defaultMode": "default",
+    "allow": [
+      "Read(*)",
+      "Edit(*)",
+      "Write(*)",
+      "WebFetch(*)",
+      "WebSearch(*)"
+    ],
+    "deny": [
+      "Bash(rm -rf /*)",
+      "Bash(sudo rm:*)"
+    ]
+  },
+  "cleanupPeriodDays": 30,
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$BRAIN_HOME/bin/brain-hook-session"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$BRAIN_HOME/bin/brain-hook-session"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$BRAIN_HOME/bin/brain-hook-prompt"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$BRAIN_HOME/bin/brain-hook-notification"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "name": "vantabrain",
+  "displayName": "VantaBrain",
+  "description": "Fleet management, session tracking, and settings sync for Claude Code across all machines",
+  "version": "0.2.5",
+  "publisher": "hakc-ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/haKC-ai/vantabrain"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "icon": "media/icon.png",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vantabrain",
+          "title": "VantaBrain",
+          "icon": "media/brain.svg"
+        }
+      ]
+    },
+    "views": {
+      "vantabrain": [
+        { "id": "vantabrain.status", "name": "Status" },
+        { "id": "vantabrain.fleet", "name": "Fleet" },
+        { "id": "vantabrain.sessions", "name": "Sessions" },
+        { "id": "vantabrain.settings", "name": "Settings" },
+        { "id": "vantabrain.learnings", "name": "Learnings & Activity" },
+        { "id": "vantabrain.plugins", "name": "Plugins" }
+      ]
+    },
+    "commands": [
+      { "command": "vantabrain.autoSync", "title": "VantaBrain: Auto Sync", "icon": "$(sync)" },
+      { "command": "vantabrain.scanFleet", "title": "VantaBrain: Scan Fleet" },
+      { "command": "vantabrain.enrollProject", "title": "VantaBrain: Enroll Current Project" },
+      { "command": "vantabrain.enrollProjectByName", "title": "VantaBrain: Enroll Project by Name" },
+      { "command": "vantabrain.pushSettings", "title": "VantaBrain: Push Settings to DB" },
+      { "command": "vantabrain.openDashboard", "title": "VantaBrain: Open Web Dashboard", "icon": "$(globe)" },
+      { "command": "vantabrain.refresh", "title": "VantaBrain: Refresh", "icon": "$(refresh)" },
+      { "command": "vantabrain.toggleSetting", "title": "VantaBrain: Toggle Setting" },
+      { "command": "vantabrain.togglePlugin", "title": "VantaBrain: Toggle Plugin" },
+      { "command": "vantabrain.installPlugin", "title": "VantaBrain: Install Plugin" },
+      { "command": "vantabrain.showBrainContext", "title": "VantaBrain: Show Hook Context for Current Project", "icon": "$(symbol-event)" },
+      { "command": "vantabrain.refreshStub", "title": "VantaBrain: Refresh CLAUDE.md Stub", "icon": "$(sync)" },
+      { "command": "vantabrain.refreshAllStubs", "title": "VantaBrain: Refresh All Stale CLAUDE.md Stubs", "icon": "$(sync)" },
+      { "command": "vantabrain.openHud", "title": "VantaBrain: Open Live HUD", "icon": "$(dashboard)" },
+      { "command": "vantabrain.router.show", "title": "VantaBrain: Open Router", "icon": "$(symbol-event)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "vantabrain.refresh", "when": "view =~ /^vantabrain\\./", "group": "navigation" },
+        { "command": "vantabrain.autoSync", "when": "view == vantabrain.status", "group": "navigation" },
+        { "command": "vantabrain.openDashboard", "when": "view == vantabrain.status", "group": "navigation" },
+        { "command": "vantabrain.openHud", "when": "view == vantabrain.status", "group": "navigation" }
+      ]
+    },
+    "configuration": {
+      "title": "VantaBrain",
+      "properties": {
+        "vantabrain.dashboardUrl": {
+          "type": "string",
+          "default": "http://localhost:3300",
+          "description": "URL of the VantaBrain web dashboard"
+        },
+        "vantabrain.mcpServerUrl": {
+          "type": "string",
+          "default": "",
+          "description": "URL of the VantaBrain MCP server (optional; leave empty if MCP is wired via Claude Code settings rather than over HTTP)"
+        },
+        "vantabrain.authServerUrl": {
+          "type": "string",
+          "default": "",
+          "description": "URL of the optional VantaBrain auth service. Leave empty for single-user / local mode."
+        },
+        "vantabrain.refreshInterval": {
+          "type": "number",
+          "default": 30,
+          "description": "Auto-refresh interval in seconds"
+        },
+        "vantabrain.hudRefreshInterval": {
+          "type": "number",
+          "default": 5,
+          "description": "Live HUD webview refresh interval in seconds (minimum 2)"
+        },
+        "vantabrain.fileDecorations": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show enrollment status as colored badges on workspace folders"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "npx @vscode/vsce package --no-dependencies",
+    "install-ext": "code --install-extension vantabrain-0.2.5.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.0"
+  }
+}

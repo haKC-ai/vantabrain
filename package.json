@@ -1,0 +1,13 @@
+{
+  "name": "vantabrain",
+  "version": "3.0.0",
+  "type": "module",
+  "main": "mcp/server.js",
+  "scripts": {
+    "start": "node mcp/server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "pg": "8.13.1"
+  }
+}

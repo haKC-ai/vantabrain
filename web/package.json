@@ -1,0 +1,17 @@
+{
+  "name": "vantabrain-web",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "better-sqlite3": "^12.8.0",
+    "dotenv": "^17.4.1",
+    "hono": "^4.7.0",
+    "postgres": "^3.4.9"
+  }
+}

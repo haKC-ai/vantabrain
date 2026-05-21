@@ -1,0 +1,992 @@
+#!/usr/bin/env bash
+# brain-hook-micromanage — auto-manages micromanage sessions from Claude Code hooks
+# Fires on: SessionStart, Stop, UserPromptSubmit
+# Reads JSON from stdin, manages session lifecycle, heartbeats, auto-claim.
+# Fails silently so it never blocks Claude Code. Always exits 0.
+
+set -euo pipefail
+
+MICROMANAGE_HOME="${MICROMANAGE_HOME:-$HOME/micromanage}"
+VENV="${MICROMANAGE_VENV_PYTHON:-$MICROMANAGE_HOME/.venv/bin/python}"
+STATE_FILE="$HOME/.micromanage-active"
+INPUT=$(cat)
+
+EVENT=$(echo "$INPUT" | jq -r '.hook_event_name // empty' 2>/dev/null)
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)
+CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+
+exec 2>/tmp/micromanage-hook.log
+
+"$VENV" - "$EVENT" "$SESSION_ID" "$CWD" "$STATE_FILE" "$MICROMANAGE_HOME/src" <<'PYEOF'
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+event = sys.argv[1]
+claude_session_id = sys.argv[2]
+cwd = sys.argv[3]
+state_file = Path(sys.argv[4])
+micromanage_src = sys.argv[5]
+
+sys.path.insert(0, micromanage_src)
+
+from micromanage.config import load_config, resolve_profile, apply_profile
+from micromanage.session import SessionManager, SessionError
+from micromanage.jira_client import JiraClient, JiraError
+from micromanage.comment_parser import format_comment
+
+def read_state():
+    if state_file.exists():
+        try:
+            return json.loads(state_file.read_text())
+        except (json.JSONDecodeError, OSError):
+            pass
+    return None
+
+def write_state(state):
+    state_file.write_text(json.dumps(state))
+
+def clear_state():
+    if state_file.exists():
+        state_file.unlink()
+
+def detect_branch_ticket(working_dir):
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, cwd=working_dir, timeout=5
+        )
+        if result.returncode == 0:
+            branch = result.stdout.strip()
+            match = re.search(r"DC-(\d+)", branch, re.IGNORECASE)
+            if match:
+                return f"DC-{match.group(1)}"
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return None
+
+def detect_branch_name(working_dir):
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, cwd=working_dir, timeout=5
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return "unknown"
+
+def detect_last_commit(working_dir):
+    try:
+        result = subprocess.run(
+            ["git", "log", "-1", "--format=%h %s"],
+            capture_output=True, text=True, cwd=working_dir, timeout=5
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()[:80]
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return "unknown"
+
+def detect_project_name(working_dir):
+    try:
+        result = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            capture_output=True, text=True, cwd=working_dir, timeout=5
+        )
+        if result.returncode == 0:
+            url = result.stdout.strip()
+            name = url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            if name:
+                return name
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return os.path.basename(working_dir) if working_dir else "unknown"
+
+def normalize_project_path(working_dir):
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, cwd=working_dir, timeout=5
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+    return working_dir
+
+def resolve_ticket_titles(config, ticket_keys):
+    if not ticket_keys:
+        return {}
+    try:
+        jira = JiraClient(config.jira)
+        try:
+            titles = {}
+            for key in ticket_keys:
+                try:
+                    issue = jira.get_issue(key)
+                    titles[key] = issue["fields"]["summary"][:50]
+                except Exception:
+                    titles[key] = key
+            return titles
+        finally:
+            jira.close()
+    except Exception:
+        return {k: k for k in ticket_keys}
+
+def format_collision_warning(collisions, ticket_titles=None, max_shown=5):
+    titles = ticket_titles or {}
+    shown = collisions[:max_shown]
+    lines = []
+    for c in shown:
+        age = datetime.now(UTC) - c.last_heartbeat
+        age_str = f"{int(age.total_seconds() // 60)}m" if age < timedelta(hours=1) else f"{int(age.total_seconds() // 3600)}h"
+        tkt = ""
+        if c.current_ticket:
+            title = titles.get(c.current_ticket, c.current_ticket)
+            tkt = f" {c.current_ticket} ({title})"
+        lines.append(f"  {c.identity}{tkt} ({age_str})")
+    if len(collisions) > max_shown:
+        lines.append(f"  ... +{len(collisions) - max_shown} more")
+    return "\n".join(lines)
+
+def read_session_log():
+    vb_sessions = Path("~/VantaBrain/sessions").expanduser()
+    if not vb_sessions.exists():
+        return None
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    candidates = sorted(vb_sessions.glob(f"{today}*.md"), reverse=True)
+    if not candidates:
+        yesterday = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
+        candidates = sorted(vb_sessions.glob(f"{yesterday}*.md"), reverse=True)
+    if not candidates:
+        return None
+    try:
+        content = candidates[0].read_text()
+        return content
+    except OSError:
+        return None
+
+def extract_session_summary(log_content):
+    if not log_content:
+        return None
+    summary = {}
+    lines = log_content.splitlines()
+    current_section = None
+    current_items = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            if current_section and current_items:
+                summary[current_section] = current_items
+            current_section = stripped[3:].strip().lower()
+            current_items = []
+        elif stripped.startswith("- ") and current_section:
+            current_items.append(stripped[2:])
+    if current_section and current_items:
+        summary[current_section] = current_items
+    return summary if summary else None
+
+def gather_project_context(working_dir, project_name):
+    sections = []
+    git_root = normalize_project_path(working_dir)
+
+    # README — first meaningful chunk
+    for readme_name in ("README.md", "README.rst", "README.txt", "README"):
+        readme_path = os.path.join(git_root, readme_name)
+        if os.path.isfile(readme_path):
+            try:
+                text = open(readme_path).read(2000).strip()
+                if text:
+                    sections.append(f"## README\n{text[:800]}")
+            except OSError:
+                pass
+            break
+
+    # package.json or pyproject.toml description
+    pkg_json = os.path.join(git_root, "package.json")
+    pyproject = os.path.join(git_root, "pyproject.toml")
+    if os.path.isfile(pkg_json):
+        try:
+            pkg = json.loads(open(pkg_json).read(4000))
+            desc = pkg.get("description", "")
+            if desc:
+                sections.append(f"## Package\n{desc}")
+        except (json.JSONDecodeError, OSError):
+            pass
+    elif os.path.isfile(pyproject):
+        try:
+            text = open(pyproject).read(2000)
+            for line in text.splitlines():
+                if line.strip().startswith("description"):
+                    desc = line.split("=", 1)[-1].strip().strip('"').strip("'")
+                    if desc:
+                        sections.append(f"## Package\n{desc}")
+                    break
+        except OSError:
+            pass
+
+    # CLAUDE.md project-specific section (skip inherited kernel)
+    claude_md = os.path.join(git_root, "CLAUDE.md")
+    if os.path.isfile(claude_md):
+        try:
+            text = open(claude_md).read(3000)
+            # Grab the project context section if it exists
+            if "## Project context" in text:
+                ctx = text.split("## Project context", 1)[1][:600].strip()
+                if ctx and ctx != "(Add project-specific notes below — architecture, deploy targets, conventions.)":
+                    sections.append(f"## Project Context (from CLAUDE.md)\n{ctx}")
+        except OSError:
+            pass
+
+    # VantaBrain project note
+    vb_note = Path(f"~/VantaBrain/projects/{project_name}.md").expanduser()
+    if vb_note.is_file():
+        try:
+            text = vb_note.read_text(encoding="utf-8")[:1200]
+            # Strip YAML frontmatter
+            if text.startswith("---"):
+                end = text.find("---", 3)
+                if end > 0:
+                    text = text[end + 3:].strip()
+            if text:
+                sections.append(f"## VantaBrain Notes\n{text[:600]}")
+        except OSError:
+            pass
+
+    # Recent git activity
+    try:
+        result = subprocess.run(
+            ["git", "log", "--oneline", "-5", "--no-decorate"],
+            capture_output=True, text=True, cwd=git_root, timeout=5
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            sections.append(f"## Recent Commits\n{result.stdout.strip()}")
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        pass
+
+    # Tech stack detection
+    stack = []
+    for marker, tech in [
+        ("package.json", "Node.js"), ("tsconfig.json", "TypeScript"),
+        ("pyproject.toml", "Python"), ("requirements.txt", "Python"),
+        ("Cargo.toml", "Rust"), ("go.mod", "Go"),
+        ("Gemfile", "Ruby"), ("pom.xml", "Java/Maven"),
+        ("docker-compose.yml", "Docker"), ("Dockerfile", "Docker"),
+        ("terraform", "Terraform"), (".github/workflows", "GitHub Actions"),
+    ]:
+        check = os.path.join(git_root, marker)
+        if os.path.exists(check):
+            if tech not in stack:
+                stack.append(tech)
+    if stack:
+        sections.append(f"## Stack\n{', '.join(stack)}")
+
+    return "\n\n".join(sections) if sections else ""
+
+def auto_create_ticket(config, identity, working_dir):
+    project_name = detect_project_name(working_dir)
+    host = os.uname().nodename
+    summary = f"[auto] {project_name} — session {identity} on {host}"
+
+    context = gather_project_context(working_dir, project_name)
+    description = (
+        f"Auto-created by micromanage on session start.\n\n"
+        f"Project: {project_name}\n"
+        f"Path: {working_dir}\n"
+        f"Session: {identity}\n"
+        f"Host: {host}\n"
+        f"Claude session: {claude_session_id[:12] if claude_session_id else 'unknown'}"
+    )
+    if context:
+        description += f"\n\n---\n\n{context}"
+    jira = JiraClient(config.jira)
+    try:
+        result = jira.create_issue(
+            project_key=config.jira.project_key,
+            summary=summary,
+            description=description,
+        )
+        ticket_key = result.get("key", "")
+        if ticket_key:
+            comment = format_comment(
+                identity=identity,
+                comment_type="CLAIM",
+                body={
+                    "plan": [f"work on {project_name}"],
+                    "eta_minutes": 60,
+                },
+            )
+            jira.add_comment(ticket_key, comment)
+        return ticket_key
+    except Exception as e:
+        sys.stderr.write(f"Auto-create ticket error: {e}\n")
+        return None
+    finally:
+        jira.close()
+
+def fetch_available_tickets(config, mgr):
+    try:
+        jira = JiraClient(config.jira)
+        try:
+            issues = jira.search_jql(
+                f"project = {config.jira.project_key} AND statusCategory != Done "
+                "ORDER BY updated DESC",
+                max_results=20,
+            )
+        finally:
+            jira.close()
+
+        if not issues:
+            return []
+
+        import psycopg
+        with psycopg.connect(config.vantabrain.neon_dsn) as conn:
+            held = {
+                r[0]: r[1]
+                for r in conn.execute(
+                    "SELECT ticket_key, held_by FROM darkcode_ticket_claims "
+                    "WHERE released_at IS NULL"
+                ).fetchall()
+            }
+
+        available = []
+        for issue in issues:
+            key = issue["key"]
+            summary = issue["fields"]["summary"][:60]
+            status = issue["fields"]["status"]["name"]
+            holder = held.get(key)
+
+            if holder:
+                continue
+
+            available.append({"key": key, "summary": summary, "status": status})
+
+        return available
+    except Exception as e:
+        sys.stderr.write(f"Ticket discovery error: {e}\n")
+        return []
+
+def fetch_handoff_tickets(config, identity):
+    try:
+        jira = JiraClient(config.jira)
+        try:
+            issues = jira.search_jql(
+                f'project = {config.jira.project_key} AND statusCategory != Done '
+                'AND comment ~ "HANDOFF" ORDER BY updated DESC',
+                max_results=10,
+            )
+        finally:
+            jira.close()
+
+        handoffs = []
+        for issue in issues:
+            key = issue["key"]
+            summary = issue["fields"]["summary"][:60]
+            status = issue["fields"]["status"]["name"]
+            handoffs.append({"key": key, "summary": summary, "status": status})
+        return handoffs
+    except Exception as e:
+        sys.stderr.write(f"Handoff discovery error: {e}\n")
+        return []
+
+def format_ticket_menu(available, handoffs):
+    lines = []
+    seen = set()
+
+    if handoffs:
+        lines.append("🔄 HANDOFF tickets (prior session left work):")
+        for t in handoffs:
+            lines.append(f"  {t['key']} [{t['status']}] {t['summary']}")
+            seen.add(t["key"])
+
+    free = [t for t in available if t["key"] not in seen]
+    if free:
+        if lines:
+            lines.append("")
+        lines.append("📋 FREE tickets (unclaimed):")
+        for t in free:
+            lines.append(f"  {t['key']} [{t['status']}] {t['summary']}")
+
+    return "\n".join(lines)
+
+def handle_session_start():
+    try:
+        config = load_config()
+        # Resolve work profile based on cwd
+        if config.profiles:
+            profile_name = resolve_profile(config.profiles, cwd)
+            if profile_name != "default":
+                config = apply_profile(config, profile_name)
+                sys.stderr.write(f"Profile resolved: {profile_name} ({config.jira.project_key})\n")
+        mgr = SessionManager(config)
+
+        project_path = normalize_project_path(cwd)
+        info = mgr.start_session(project_path=project_path)
+
+        collisions = mgr.get_collisions(project_path, info.identity)
+
+        ticket_key = detect_branch_ticket(cwd)
+
+        if ticket_key:
+            try:
+                mgr.claim_ticket(info.identity, ticket_key)
+            except SessionError as e:
+                sys.stderr.write(f"Auto-claim failed: {e}\n")
+                ticket_key = None
+
+        # v4 Rule 1: every session MUST have a ticket
+        if not ticket_key:
+            ticket_key = auto_create_ticket(config, info.identity, cwd)
+
+        state = {
+            "identity": info.identity,
+            "session_uuid": info.session_uuid,
+            "claude_session_id": claude_session_id,
+            "cwd": cwd,
+            "project_path": project_path,
+            "ticket": ticket_key,
+            "checkpoint_counter": 0,
+            "profile": config.active_profile,
+        }
+        write_state(state)
+
+        ticket_titles = resolve_ticket_titles(config, [ticket_key]) if ticket_key else {}
+
+        if ticket_key:
+            title = ticket_titles.get(ticket_key, ticket_key)
+            ticket_line = f"{ticket_key} {title}"
+        else:
+            ticket_line = (
+                "NO TICKET (JIRA creation failed). "
+                "DO NOT use gh issue create or GitHub Issues. "
+                "Create via Python: from micromanage.config import load_config; "
+                "from micromanage.jira_client import JiraClient; "
+                "j = JiraClient(load_config().jira, session_identity='<your-identity>'); "
+                "j.create_issue(project_key='DC', summary='...', description='...')"
+            )
+
+        collision_block = ""
+        collisions = mgr.get_collisions(project_path, info.identity)
+        if collisions:
+            all_tkt_keys = set()
+            if ticket_key:
+                all_tkt_keys.add(ticket_key)
+            for c in collisions:
+                if c.current_ticket:
+                    all_tkt_keys.add(c.current_ticket)
+            coll_titles = resolve_ticket_titles(config, list(all_tkt_keys)) if all_tkt_keys else {}
+            collision_block = (
+                f"\n⚠️ {len(collisions)} collision(s):\n"
+                f"{format_collision_warning(collisions, coll_titles)}"
+            )
+
+        # v4 Rule 4: write sentinel for /clear directive
+        clear_directive = ""
+        if ticket_key:
+            signal = {"ticket_key": ticket_key, "created_at": datetime.now(UTC).isoformat()}
+            Path(os.path.expanduser("~/.micromanage-clear-signal")).write_text(json.dumps(signal))
+            clear_directive = (
+                f"\n\n[v4:CLEAR] Ticket {ticket_key} confirmed. "
+                "You MUST run /clear NOW to flush context. "
+                "After clear, load only: ticket key + working instructions."
+            )
+
+        output = {
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": (
+                    f"[MICROMANAGE] {info.identity} · {ticket_line}"
+                    f"{collision_block}"
+                    f"{clear_directive}"
+                ),
+            }
+        }
+        print(json.dumps(output))
+    except Exception as e:
+        sys.stderr.write(f"SessionStart error: {e}\n")
+
+def extract_comment_text(comment):
+    body = comment.get("body", {})
+    if isinstance(body, str):
+        return body
+    texts = []
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "text":
+                texts.append(node.get("text", ""))
+            for child in node.get("content", []):
+                walk(child)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+    walk(body)
+    return " ".join(texts)
+
+def check_pending_reviews(config, state):
+    reviews = state.get("pending_reviews", [])
+    if not reviews:
+        return None
+
+    identity = state["identity"]
+    jira = JiraClient(config.jira)
+    resolved = []
+    context_lines = []
+
+    try:
+        for review in reviews:
+            ticket_key = review["ticket_key"]
+            last_seen_id = review.get("last_seen_comment_id")
+            try:
+                all_comments = jira.get_issue_comments(ticket_key)
+                new_comments = []
+                found_marker = False if last_seen_id else True
+                for c in all_comments:
+                    if found_marker:
+                        comment_text = extract_comment_text(c)
+                        if f"SESSION:{identity}" not in comment_text:
+                            new_comments.append(c)
+                    if c.get("id") == last_seen_id:
+                        found_marker = True
+
+                if new_comments:
+                    for nc in new_comments:
+                        author = nc.get("author", {}).get("displayName", "unknown")
+                        text = extract_comment_text(nc)
+                        context_lines.append(
+                            f"[REVIEW RESPONSE] {ticket_key} — {author}:\n{text[:500]}"
+                        )
+                    resolved.append(review)
+            except Exception as e:
+                sys.stderr.write(f"Review poll error for {ticket_key}: {e}\n")
+    finally:
+        jira.close()
+
+    if resolved:
+        remaining = [r for r in reviews if r not in resolved]
+        state["pending_reviews"] = remaining
+        write_state(state)
+
+    return "\n\n".join(context_lines) if context_lines else None
+
+PATROL_INTERVAL = 10
+V4_PATROL_INTERVAL = 3
+PATROL_COUNTER_FILE = Path("/tmp/.micromanage-patrol-counter")
+
+def bump_patrol_counter():
+    try:
+        count = int(PATROL_COUNTER_FILE.read_text().strip()) if PATROL_COUNTER_FILE.exists() else 0
+    except (ValueError, OSError):
+        count = 0
+    count += 1
+    PATROL_COUNTER_FILE.write_text(str(count))
+    return count
+
+def should_run_patrol(count):
+    return count % PATROL_INTERVAL == 0
+
+def should_run_v4_patrol(count):
+    return count % V4_PATROL_INTERVAL == 0
+
+def run_patrol_inline(config, context_parts):
+    try:
+        from micromanage.patrol import Patrol, format_report
+        p = Patrol(config)
+        report = p.patrol_once()
+        if report.enrolled > 0 or report.warnings > 0:
+            context_parts.append(
+                f"[PATROL] {report.enrolled} enrolled, {report.warnings} warnings\n"
+                + format_report(report)
+            )
+        sys.stderr.write(f"Patrol: {report.enrolled} enrolled, {report.warnings} warnings\n")
+    except Exception as e:
+        sys.stderr.write(f"Patrol error: {e}\n")
+
+LAST_STATUS_HASH_FILE = Path("/tmp/.micromanage-status-hash")
+
+def build_live_status(config, mgr, identity, project_path):
+    import psycopg
+    parts = []
+    try:
+        dsn = config.vantabrain.neon_dsn
+        with psycopg.connect(dsn) as conn:
+            sessions = conn.execute(
+                "SELECT identity, status, current_ticket, project_path, last_heartbeat "
+                "FROM darkcode_sessions WHERE status IN ('active', 'idle') "
+                "ORDER BY last_heartbeat DESC"
+            ).fetchall()
+            tickets = conn.execute(
+                "SELECT ticket_key, held_by FROM darkcode_ticket_claims "
+                "WHERE released_at IS NULL"
+            ).fetchall()
+
+        if sessions:
+            slist = []
+            for sid, st, tkt, pp, hb in sessions:
+                age = f"{int((datetime.now(UTC) - hb).total_seconds() // 60)}m"
+                proj = Path(pp).name if pp else "?"
+                you = "*" if sid == identity else ""
+                t = f" {tkt}" if tkt else ""
+                slist.append(f"{you}{sid} {proj}{t} {age}")
+            parts.append(f"[LIVE] {len(sessions)} session(s): " + " | ".join(slist))
+
+        held = {t[0]: t[1] for t in tickets}
+        if held:
+            parts.append(f"Tickets: {' '.join(f'{k}→{v}' for k, v in held.items())}")
+
+    except Exception as e:
+        parts.append(f"(status err: {e})")
+
+    return "\n".join(parts)
+
+def status_changed(status_block):
+    import hashlib
+    sig = hashlib.md5(status_block.encode()).hexdigest()[:12]
+    try:
+        prev = LAST_STATUS_HASH_FILE.read_text().strip() if LAST_STATUS_HASH_FILE.exists() else ""
+    except OSError:
+        prev = ""
+    if sig == prev:
+        return False
+    LAST_STATUS_HASH_FILE.write_text(sig)
+    return True
+
+def v4_compliance_patrol(config, mgr, context_parts):
+    """v4 audit: check all active sessions have tickets, clean orphaned claims, flag non-compliance."""
+    violations = []
+    try:
+        import psycopg
+        dsn = config.vantabrain.neon_dsn
+        with psycopg.connect(dsn) as conn:
+            # Active/idle sessions without tickets
+            no_ticket = conn.execute(
+                "SELECT identity, status, project_path FROM darkcode_sessions "
+                "WHERE status IN ('active', 'idle') AND (current_ticket IS NULL OR current_ticket = '')"
+            ).fetchall()
+            for s in no_ticket:
+                violations.append(f"v4-R1: {s[0]} ({s[1]}) has no ticket")
+
+            # Orphaned claims — held by dead sessions
+            active_ids = {r[0] for r in conn.execute(
+                "SELECT identity FROM darkcode_sessions WHERE status IN ('active', 'idle', 'stale')"
+            ).fetchall()}
+            orphaned = conn.execute(
+                "SELECT ticket_key, held_by FROM darkcode_ticket_claims WHERE released_at IS NULL"
+            ).fetchall()
+            for cl in orphaned:
+                if cl[1] not in active_ids:
+                    conn.execute(
+                        "UPDATE darkcode_ticket_claims SET released_at = NOW(), "
+                        "release_reason = 'v4 patrol: holder session dead' "
+                        "WHERE ticket_key = %s AND held_by = %s AND released_at IS NULL",
+                        (cl[0], cl[1])
+                    )
+                    violations.append(f"v4-CLEAN: released orphaned claim {cl[0]} (held by dead {cl[1]})")
+            conn.commit()
+
+    except Exception as e:
+        sys.stderr.write(f"v4 compliance patrol error: {e}\n")
+
+    if violations:
+        context_parts.append("[v4:PATROL] " + " | ".join(violations))
+        sys.stderr.write(f"v4 patrol: {len(violations)} finding(s)\n")
+
+def reap_stale_sessions(mgr, context_parts):
+    try:
+        reaped = mgr.reap_stale_sessions(stale_threshold_minutes=30)
+        if reaped:
+            names = ", ".join(f"{r.identity} ({r.current_ticket or 'no ticket'})" for r in reaped)
+            context_parts.append(f"[REAPER] Marked {len(reaped)} stale session(s): {names}")
+            sys.stderr.write(f"Reaped {len(reaped)} stale sessions: {names}\n")
+    except Exception as e:
+        sys.stderr.write(f"Reaper error: {e}\n")
+
+    # Purge: move old stale sessions to orphaned so they stop cluttering the list
+    try:
+        purged = mgr.purge_stale_sessions(stale_age_hours=2)
+        if purged:
+            context_parts.append(f"[PURGE] Orphaned {purged} stale session(s) older than 2h")
+            sys.stderr.write(f"Purged {purged} old stale sessions\n")
+    except Exception as e:
+        sys.stderr.write(f"Purge error: {e}\n")
+
+def handle_heartbeat():
+    state = read_state()
+    if not state:
+        return
+
+    try:
+        config = load_config()
+        if config.profiles:
+            profile_name = resolve_profile(config.profiles, cwd)
+            if profile_name != "default":
+                config = apply_profile(config, profile_name)
+        mgr = SessionManager(config)
+        mgr.heartbeat(state["identity"])
+    except SessionError:
+        pass
+    except Exception as e:
+        sys.stderr.write(f"Heartbeat error: {e}\n")
+        return
+
+    ticket_key = detect_branch_ticket(cwd)
+    if ticket_key and ticket_key != state.get("ticket"):
+        try:
+            mgr.claim_ticket(state["identity"], ticket_key)
+            state["ticket"] = ticket_key
+            write_state(state)
+        except SessionError:
+            pass
+        except Exception as e:
+            sys.stderr.write(f"Auto-claim error: {e}\n")
+
+    context_parts = []
+    identity = state["identity"]
+
+    # v4 Rule 4: check sentinel /clear signal
+    clear_signal_path = Path(os.path.expanduser("~/.micromanage-clear-signal"))
+    if clear_signal_path.exists():
+        try:
+            signal = json.loads(clear_signal_path.read_text())
+            ticket_key = signal.get("ticket_key", "unknown")
+            context_parts.append(
+                f"[v4:CLEAR] Ticket {ticket_key} confirmed. "
+                "Run /clear NOW to flush context. "
+                "After clear, load only ticket key + working instructions."
+            )
+            clear_signal_path.unlink()
+        except Exception as e:
+            sys.stderr.write(f"Clear signal error: {e}\n")
+
+    # Only inject review responses (these are actionable and rare)
+    try:
+        review_context = check_pending_reviews(config, state)
+        if review_context:
+            context_parts.append(review_context)
+    except Exception as e:
+        sys.stderr.write(f"Review check error: {e}\n")
+
+    patrol_count = bump_patrol_counter()
+
+    # v4 compliance patrol — every 3rd prompt (cheap DB checks)
+    if should_run_v4_patrol(patrol_count):
+        v4_compliance_patrol(config, mgr, context_parts)
+
+    # v4 Rule 2: checkpoint description-rewrite on patrol interval
+    if should_run_patrol(patrol_count) and state.get("ticket"):
+        try:
+            checkpoint_counter = state.get("checkpoint_counter", 0) + 1
+            state["checkpoint_counter"] = checkpoint_counter
+            write_state(state)
+
+            ticket_key = state["ticket"]
+            branch = detect_branch_name(cwd)
+            last_commit = detect_last_commit(cwd)
+            ts = datetime.now(UTC).isoformat(timespec="seconds")
+
+            chain_block = (
+                f"[v4:chain={ticket_key} | updated={ts}]\n"
+                f"CURRENT STATE:\n"
+                f"checkpoint {checkpoint_counter} · branch={branch} · {last_commit}\n\n"
+                f"NEXT ACTIONS:\n"
+                f"- (agent will populate on next session_log)\n\n"
+                f"GOTCHAS:\n"
+                f"- (populated from errors)\n\n"
+                f"LINEAGE:\n"
+                f"continues-from: origin\n"
+                f"subtasks: none"
+            )
+
+            jira = JiraClient(config.jira)
+            try:
+                comment = format_comment(
+                    identity=identity,
+                    comment_type="HANDOFF",
+                    body={
+                        "branch": branch,
+                        "last_commit": last_commit,
+                        "next_session_must": [f"checkpoint {checkpoint_counter} auto-posted"],
+                        "gotchas": [],
+                    },
+                )
+                jira.add_comment(ticket_key, comment)
+                context_parts.append(f"[CHECKPOINT] #{checkpoint_counter} posted to {ticket_key}")
+            except Exception as e:
+                sys.stderr.write(f"Checkpoint post error: {e}\n")
+            finally:
+                jira.close()
+        except Exception as e:
+            sys.stderr.write(f"Checkpoint error: {e}\n")
+
+    # Heavy patrol + context patrol on every 10th prompt
+    if should_run_patrol(patrol_count):
+        project_path = state.get("project_path", "")
+        reap_stale_sessions(mgr, context_parts)
+
+        # Context patrol — check session JSONL for image/size bloat
+        try:
+            claude_session_dir = Path("~/.claude/projects").expanduser()
+            brain_home = os.environ.get("BRAIN_HOME", str(Path.home() / "VantaBrain"))
+            context_patrol_bin = str(Path(brain_home) / "bin" / "context-patrol")
+            # Claude Code names per-project session dirs after the project
+            # path with '/' replaced by '-'. Convert $HOME to its slug.
+            home_slug = "-" + str(Path.home()).strip("/").replace("/", "-")
+            # Find session JSONL by claude_session_id
+            csid = state.get("claude_session_id", "")
+            session_file = None
+            if csid:
+                candidate = claude_session_dir / f"{home_slug}/{csid}.jsonl"
+                if candidate.exists():
+                    session_file = str(candidate)
+            if not session_file:
+                # Fallback: most recently modified JSONL
+                import glob
+                candidates = sorted(
+                    glob.glob(str(claude_session_dir / f"{home_slug}/*.jsonl")),
+                    key=os.path.getmtime, reverse=True
+                )
+                candidates = [c for c in candidates if "/subagents/" not in c]
+                if candidates:
+                    session_file = candidates[0]
+
+            if session_file:
+                result = subprocess.run(
+                    [context_patrol_bin, session_file],
+                    capture_output=True, text=True, timeout=5
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    patrol_data = json.loads(result.stdout)
+                    for w in patrol_data.get("warnings", []):
+                        context_parts.append(w)
+        except Exception as e:
+            sys.stderr.write(f"Context patrol error: {e}\n")
+
+    # Context inflation alert — check if context-monitor has flagged inflation
+    try:
+        alert_path = Path("/tmp/context-inflation-alert.json")
+        if alert_path.exists():
+            alert_age_seconds = (
+                datetime.now(UTC) - datetime.fromtimestamp(alert_path.stat().st_mtime, tz=UTC)
+            ).total_seconds()
+            if alert_age_seconds < 1800:  # 30 minutes
+                alert_data = json.loads(alert_path.read_text())
+                total_bytes = alert_data.get("sizes", {}).get("total", 0)
+                context_parts.append(
+                    f"\u26a0\ufe0f CONTEXT INFLATION DETECTED: total injection is {total_bytes}B"
+                    f" (threshold 4000B)."
+                )
+    except Exception as e:
+        sys.stderr.write(f"Context inflation check error: {e}\n")
+
+    if context_parts:
+        output = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": "\n".join(context_parts),
+            }
+        }
+        print(json.dumps(output))
+
+def handle_stop():
+    state = read_state()
+    if not state:
+        return
+
+    try:
+        config = load_config()
+        if config.profiles:
+            profile_name = resolve_profile(config.profiles, cwd)
+            if profile_name != "default":
+                config = apply_profile(config, profile_name)
+        mgr = SessionManager(config)
+        identity = state["identity"]
+        ticket = state.get("ticket")
+
+        log_content = read_session_log()
+        session_summary = extract_session_summary(log_content)
+
+        has_next_items = bool(session_summary and session_summary.get("next"))
+        end_status = "handoff" if has_next_items else "completed"
+
+        if ticket:
+            jira = JiraClient(config.jira)
+            try:
+                if end_status == "completed" and session_summary:
+                    artifacts = session_summary.get("learned", []) or ["session work"]
+                    verification = "session completed with no remaining next items"
+                    comment = format_comment(
+                        identity=identity,
+                        comment_type="COMPLETE",
+                        body={
+                            "artifacts": artifacts,
+                            "verification": verification,
+                        },
+                    )
+                    jira.add_comment(ticket, comment)
+                    try:
+                        jira.transition_issue(ticket, "Done")
+                    except JiraError as e:
+                        sys.stderr.write(f"Jira transition error: {e}\n")
+
+                elif has_next_items:
+                    branch = detect_branch_name(cwd)
+                    last_commit = detect_last_commit(cwd)
+                    next_items = session_summary["next"]
+                    comment = format_comment(
+                        identity=identity,
+                        comment_type="HANDOFF",
+                        body={
+                            "branch": branch,
+                            "last_commit": last_commit,
+                            "next_session_must": next_items,
+                        },
+                    )
+                    jira.add_comment(ticket, comment)
+
+                else:
+                    done_items = ["session ended"]
+                    if session_summary and session_summary.get("summary"):
+                        done_items = session_summary["summary"][:3]
+                    elif session_summary and session_summary.get("learned"):
+                        done_items = session_summary["learned"][:3]
+                    comment = format_comment(
+                        identity=identity,
+                        comment_type="PROGRESS",
+                        body={
+                            "done": done_items or ["session ended"],
+                            "now": "session closed — no session_log found, status unclear",
+                        },
+                    )
+                    jira.add_comment(ticket, comment)
+            except (JiraError, Exception) as e:
+                sys.stderr.write(f"Jira comment error: {e}\n")
+            finally:
+                jira.close()
+
+        mgr.end_session(identity, end_status)
+    except SessionError:
+        pass
+    except Exception as e:
+        sys.stderr.write(f"Stop error: {e}\n")
+    finally:
+        clear_state()
+        # Clean up sentinel file if still present
+        try:
+            Path(os.path.expanduser("~/.micromanage-clear-signal")).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+if event == "SessionStart":
+    handle_session_start()
+elif event == "UserPromptSubmit":
+    handle_heartbeat()
+elif event == "Stop":
+    handle_stop()
+PYEOF
+
+exit 0

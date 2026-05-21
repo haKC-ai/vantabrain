@@ -1,0 +1,73 @@
+# ── OS / editor noise ──────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/settings.json
+*.swp
+*~
+
+# ── Node ───────────────────────────────────────────────────────────────────
+node_modules/
+mcp/node_modules/
+mcp/package-lock.json
+cli/node_modules/
+cli/package-lock.json
+cli/dist/
+auth/node_modules/
+auth/package-lock.json
+
+# ── Python (integrations/jira) ─────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.so
+.coverage
+htmlcov/
+
+# ── Env / secrets ──────────────────────────────────────────────────────────
+.env
+*.env
+!.env.example
+.env.local
+.envrc
+secrets.json
+credentials.json
+
+# ── Local runtime / cache ──────────────────────────────────────────────────
+_status.md
+.live/
+brain.db
+*.sqlite
+*.sqlite3
+.cache/
+.claude/settings.json
+.claude/settings.local.json
+_claude/settings.json
+fleet/harvested/
+fleet/inventory.json
+fleet/inventory-*.json
+
+# ── Backups / dumps (never commit) ─────────────────────────────────────────
+*.bak
+*.bak.*
+*.sql.gz
+*.pkl
+*.pickle
+backups/
+
+# ── Obsidian-style local state ─────────────────────────────────────────────
+.obsidian/
+.trash/
+
+# ── Logs ───────────────────────────────────────────────────────────────────
+*.log

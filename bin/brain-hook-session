@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# brain-hook-session — called by Claude Code hooks on SessionStart and Stop
+# Reads JSON from stdin, notifies VantaBrain web API, and on SessionStart
+# emits additionalContext (kernel + recall + recent sessions + plugins) so the
+# model is fully briefed BEFORE its first turn.
+#
+# Output protocol (Claude Code hooks):
+#   stdout JSON of shape:
+#     {"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}
+#
+# Fails silently so it never blocks Claude Code. Always exits 0.
+
+DASHBOARD_URL="${DASHBOARD_URL:-http://localhost:3300}"
+INPUT=$(cat)
+
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)
+EVENT=$(echo "$INPUT" | jq -r '.hook_event_name // empty' 2>/dev/null)
+CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+MACHINE=$(hostname -s 2>/dev/null || hostname)
+
+# Always notify the web API (fire and forget) — feeds the dashboard activity stream
+curl -sf -X POST "$DASHBOARD_URL/api/hook/session" \
+  -H "Content-Type: application/json" \
+  -d "{\"event\":\"$EVENT\",\"session_id\":\"$SESSION_ID\",\"cwd\":\"$CWD\",\"machine\":\"$MACHINE\"}" \
+  >/dev/null 2>&1 &
+
+if [ "$EVENT" = "PreCompact" ]; then
+  # Fires BEFORE the conversation window gets summarized.
+  #
+  # Old behavior: emit a reminder telling the model to call session_log + git_sync.
+  # That was "remind and hope" — if the model ignored the reminder, state was lost.
+  #
+  # New behavior: fire POST /api/brain/compact-save directly from the hook. The
+  # server reads .claude/memory/* + .claude/plans/* from the cwd and pushes them
+  # to brain_decisions / brain_plans / brain_tasks / brain_learnings, then logs
+  # a brain_compactions row. Idempotent — safe to fire on every PreCompact.
+  #
+  # This runs without the model's cooperation, so state is preserved even when
+  # the model is mid-thought or about to lose context.
+
+  SAVE_PAYLOAD=$(jq -n \
+    --arg session_id "$SESSION_ID" \
+    --arg machine "$MACHINE" \
+    --arg cwd "$CWD" \
+    --arg project "$(basename "$CWD")" \
+    '{session_id:$session_id, machine:$machine, cwd:$cwd, project:$project, source:"hook:PreCompact"}')
+
+  SAVE_RESULT=$(curl -sf -m 10 -X POST "$DASHBOARD_URL/api/brain/compact-save" \
+    -H "Content-Type: application/json" \
+    -d "$SAVE_PAYLOAD" 2>/dev/null)
+
+  # Build a verification reminder for the model. Even though we just saved
+  # everything server-side, the model still needs to know what was preserved
+  # so it can verify after compaction that nothing critical was dropped.
+  if [ -n "$SAVE_RESULT" ]; then
+    SAVED_SUMMARY=$(echo "$SAVE_RESULT" | jq -r '"decisions:\(.decisions // 0) plans:\(.plans // 0) tasks:\(.tasks // 0) learnings:\(.learnings // 0) compaction_id:\(.compaction_id // "?")"' 2>/dev/null || echo "saved")
+  else
+    SAVED_SUMMARY="(API unreachable — no auto-save; you MUST call session_log sync:false + git_sync before /compact)"
+  fi
+
+  # Check session JSONL for image bloat before compaction
+  IMAGE_WARNING=""
+  if [ -n "$SESSION_ID" ]; then
+    SESSION_FILE=$(find "$HOME/.claude/projects" -name "*.jsonl" -newer /tmp/.context-monitor-ref 2>/dev/null -exec grep -l "$SESSION_ID" {} \; 2>/dev/null | head -1)
+    if [ -z "$SESSION_FILE" ]; then
+      # Fallback: find by modification time (most recent)
+      SESSION_FILE=$(find "$HOME/.claude/projects" -maxdepth 2 -name "*.jsonl" ! -path "*/subagents/*" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2)
+    fi
+    if [ -n "$SESSION_FILE" ] && [ -f "$SESSION_FILE" ]; then
+      FILE_SIZE=$(stat -c%s "$SESSION_FILE" 2>/dev/null || echo 0)
+      IMAGE_COUNT=$(grep -c '"type":"image"' "$SESSION_FILE" 2>/dev/null || echo 0)
+      if [ "$IMAGE_COUNT" -gt 0 ]; then
+        IMAGE_WARNING=" Images in context: ${IMAGE_COUNT}. Summarize what you saw in images NOW — base64 data won't survive compaction. Write descriptions to conversation before they're lost."
+      fi
+    fi
+  fi
+
+  REMINDER="✻ PreCompact: auto-saved → $SAVED_SUMMARY.${IMAGE_WARNING} After compact: run get_kernel if rules lost."
+
+  jq -n --arg ctx "$REMINDER" '{systemMessage: $ctx}'
+  exit 0
+fi
+
+if [ "$EVENT" = "PostCompact" ]; then
+  # Fires AFTER compaction. Instead of re-injecting the full 5-10KB kernel,
+  # emit a minimal reminder. The model can call get_kernel if it needs rules.
+  REMINDER="✻ PostCompact: context was compacted. State was auto-saved to Neon by PreCompact hook. If you lost kernel rules or identity, run get_kernel + recall to reload."
+  jq -n --arg ctx "$REMINDER" '{systemMessage: $ctx}'
+  exit 0
+fi
+
+if [ "$EVENT" = "SessionStart" ]; then
+  # ── handoff resume breadcrumb ──────────────────────────────────────────────
+  # If the router wrote a pending-handoff file in the prior session, surface
+  # it to the resumed session so the model can pick up where the other account
+  # left off. The file is removed ONLY after we confirm the note was emitted
+  # (HANDOFF_EMITTED=1) — silent loss is worse than a duplicate resume prompt.
+  PENDING_FILE="$HOME/VantaBrain/.handoff-pending"
+  HANDOFF_NOTE=""
+  PENDING_REASON=""
+  HANDOFF_EMITTED=0
+  # Guard: refuse to consume a symlinked pending file (TOCTOU / symlink attack).
+  if [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ]; then
+    PARSED=$(node -e "
+try {
+  var d = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));
+  process.stdout.write((d.prior_session_id || '') + '\t' + (d.reason || ''));
+} catch(e) {}
+" "$PENDING_FILE" 2>/dev/null || echo "")
+    IFS=$'\t' read -r PRIOR_SESSION_ID PENDING_REASON <<< "$PARSED"
+    if [ -n "$PRIOR_SESSION_ID" ]; then
+      HANDOFF_NOTE=$(jq -nr \
+        --arg sid "$PRIOR_SESSION_ID" \
+        --arg rsn "$PENDING_REASON" \
+        '"[VantaBrain] Handoff resume: prior session was " + $sid + " — reason: " + $rsn + ". You are resuming a handoff. First action: call get_kernel, then session_resume(" + ($sid | @json) + "), then continue."')
+    fi
+  fi
+
+  # Trigger settings sync in the background
+  if [ -f "$HOME/.claude/settings.json" ]; then
+    curl -sf -X POST "$DASHBOARD_URL/api/settings/sync" \
+      -H "Content-Type: application/json" \
+      -d "{\"settings\":$(cat "$HOME/.claude/settings.json"),\"machine\":\"$MACHINE\"}" \
+      >/dev/null 2>&1 &
+  fi
+
+  # Auto-stub a minimal project CLAUDE.md ONLY when ALL these are true:
+  #   1. cwd is a real directory and not $HOME
+  #   2. no CLAUDE.md exists yet
+  #   3. cwd is NOT inside a git repo (creating an untracked CLAUDE.md inside
+  #      a tracked repo causes ff-only merge conflicts when upstream later
+  #      tracks the same file)
+  #
+  # The stub is intentionally tiny: it points at the global kernel and adds
+  # nothing else. The kernel at ~/.claude/CLAUDE.md owns the entire protocol;
+  # duplicating it per-project causes drift and merge collisions.
+  if [ -n "$CWD" ] && [ -d "$CWD" ] && [ "$CWD" != "$HOME" ] && [ ! -f "$CWD/CLAUDE.md" ]; then
+    INSIDE_GIT=0
+    if git -C "$CWD" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      INSIDE_GIT=1
+    fi
+    if [ "$INSIDE_GIT" = "0" ]; then
+      PROJECT_NAME=$(basename "$CWD")
+      cat > "$CWD/CLAUDE.md" <<EOF
+# $PROJECT_NAME
+<!-- vb-stub: v3 -->
+
+> Auto-generated by VantaBrain on $(date +%Y-%m-%d). Safe to delete or edit.
+> The full brain protocol lives in \`~/.claude/CLAUDE.md\` (global kernel) and \`~/VantaBrain/_kernel/\` (rules, patterns, identity, compact lifecycle).
+> This file is for **project-specific** context only — architecture notes, deploy targets, anything the kernel can't know.
+
+## Project context
+
+(Add notes here.)
+EOF
+    fi
+  fi
+
+  # Fetch session prep payload from the web API and emit additionalContext
+  PREP_PAYLOAD=$(jq -n \
+    --arg cwd "$CWD" \
+    --arg machine "$MACHINE" \
+    --arg session_id "$SESSION_ID" \
+    '{cwd:$cwd, machine:$machine, session_id:$session_id}')
+
+  PREP_RESPONSE=$(curl -sf -m 5 -X POST "$DASHBOARD_URL/api/session/prep" \
+    -H "Content-Type: application/json" \
+    -d "$PREP_PAYLOAD" 2>/dev/null)
+
+  if [ -n "$PREP_RESPONSE" ]; then
+    ADDITIONAL_CONTEXT=$(echo "$PREP_RESPONSE" | jq -r '.additionalContext // empty' 2>/dev/null)
+    if [ -n "$ADDITIONAL_CONTEXT" ]; then
+      # Render the wu.txt-style banner with live values (kernel/vault/sync/git/
+      # plugins/agents/session/security/status). Prepended to the first-response
+      # protocol so the user sees it before the agent's greeting.
+      BANNER=""
+      if [ -x "$HOME/VantaBrain/bin/render-banner" ]; then
+        BANNER=$(VB_CWD="$CWD" "$HOME/VantaBrain/bin/render-banner" 2>/dev/null || true)
+      fi
+
+      FIRST_RESPONSE_PROTOCOL="First message: greet with \`✻ VantaBrain · <project> · <machine>\`, list 3-6 relevant plugins, then answer.
+
+"
+      COMBINED_CTX="${FIRST_RESPONSE_PROTOCOL}${ADDITIONAL_CONTEXT}${HANDOFF_NOTE}"
+      jq -n \
+        --arg ctx "$COMBINED_CTX" \
+        '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
+      [ -n "$HANDOFF_NOTE" ] && HANDOFF_EMITTED=1
+    fi
+  fi
+
+  # If the dashboard was unreachable (or returned empty context) but we have a
+  # handoff note we haven't yet emitted, deliver it so the breadcrumb is not
+  # silently lost. A duplicate resume prompt is acceptable; silent loss is not.
+  if [ -n "$HANDOFF_NOTE" ] && [ "$HANDOFF_EMITTED" = "0" ]; then
+    jq -n --arg ctx "$HANDOFF_NOTE" \
+      '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
+    HANDOFF_EMITTED=1
+  fi
+
+  # Remove the pending file only after confirmed emit — never before.
+  # Re-check the symlink guard at delete time to close the TOCTOU window
+  # between the line-114 read guard and this rm.
+  if [ "$HANDOFF_EMITTED" = "1" ] && [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ]; then
+    rm -f "$PENDING_FILE"
+  fi
+fi
+
+exit 0

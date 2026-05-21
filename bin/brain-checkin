@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# brain-checkin — worker onboarding for parallel-session daemon
+#
+# Run this in any new Claude session or terminal that will be editing
+# the canonical tree. It prints your worker-id, the protocol, and
+# sets up shell aliases for the 5 verbs.
+#
+# Usage:
+#   brain-checkin [--log <channel-log>]
+#   source <(brain-checkin --aliases)
+#
+# After running, workers use: claim, seal, release, note, ask
+
+set -euo pipefail
+
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+DAEMON_STATE_DIR="${BRAIN_HOME}/.daemon"
+DAEMON_STATE_FILE="${DAEMON_STATE_DIR}/state.json"
+
+# ── resolve channel log ───────────────────────────────────────────────────────
+
+CHANNEL_LOG="/tmp/brain-daemon.log"
+
+if [ -f "$DAEMON_STATE_FILE" ]; then
+  CHANNEL_LOG=$(python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: s = json.load(f)
+print(s.get('channel_log', '/tmp/brain-daemon.log'))
+" 2>/dev/null || echo "/tmp/brain-daemon.log")
+fi
+
+# Parse args
+ALIASES_ONLY=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --log)     CHANNEL_LOG="${2:?--log requires a path}"; shift 2 ;;
+    --aliases) ALIASES_ONLY=true; shift ;;
+    --help|-h) grep '^#' "$0" | head -12 | sed 's/^# \?//'; exit 0 ;;
+    *)         echo "brain-checkin: unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+# ── worker ID ──────────────────────────────────────────────────────────────────
+
+WORKER_ID="worker-$$"
+
+# ── aliases mode ───────────────────────────────────────────────────────────────
+
+if $ALIASES_ONLY; then
+  cat <<ALIASES
+# brain-daemon worker aliases for $WORKER_ID
+# Channel: $CHANNEL_LOG
+export BRAIN_DAEMON_WORKER="$WORKER_ID"
+export BRAIN_DAEMON_LOG="$CHANNEL_LOG"
+
+claim() {
+  local slice="\${1:?usage: claim <slice> [paths...]}"
+  shift
+  local paths="\${*:--}"
+  echo "\$(date +%s)  $WORKER_ID  CLAIM  \$slice \$paths" >> "$CHANNEL_LOG"
+  echo "claimed: \$slice"
+}
+
+seal() {
+  local slice="\${1:?usage: seal <slice> [paths...]}"
+  shift
+  local paths="\${*:--}"
+  echo "\$(date +%s)  $WORKER_ID  SEAL  \$slice \$paths" >> "$CHANNEL_LOG"
+  echo "sealed: \$slice"
+}
+
+release() {
+  local slice="\${1:?usage: release <slice>}"
+  echo "\$(date +%s)  $WORKER_ID  RELEASE  \$1" >> "$CHANNEL_LOG"
+  echo "released: \$1"
+}
+
+note() {
+  echo "\$(date +%s)  $WORKER_ID  NOTE  \$*" >> "$CHANNEL_LOG"
+}
+
+ask() {
+  echo "\$(date +%s)  $WORKER_ID  ASK  \$*" >> "$CHANNEL_LOG"
+  echo "question posted — daemon will respond on channel"
+}
+ALIASES
+  exit 0
+fi
+
+# ── full checkin output ────────────────────────────────────────────────────────
+
+cat <<CHECKIN
+========================================
+  brain-daemon worker checkin
+========================================
+
+  Worker ID:   $WORKER_ID
+  Channel:     $CHANNEL_LOG
+
+----------------------------------------
+  PROTOCOL — 5 verbs
+----------------------------------------
+
+  Format: <epoch>  <worker-id>  <VERB>  <payload>
+
+  CLAIM <slice> <paths>   Reserve a slice before editing
+  SEAL <slice> <paths>    Unit done — daemon commits + pushes + deploys
+  RELEASE <slice>         Abandon a claim
+  NOTE <text>             FYI or summary (informational)
+  ASK <question>          Blocked — needs a decision
+
+  Runtime-only SEAL: use "SEAL <slice> -" for actions with no file edits.
+
+----------------------------------------
+  PATHS
+----------------------------------------
+
+  Canonical tree:  $(python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: s = json.load(f)
+print(s.get('project_dir', '(not set)'))
+" 2>/dev/null || echo "(daemon not running)")
+  Runtime:         $(python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: s = json.load(f)
+print(s.get('runtime_dir', '-'))
+" 2>/dev/null || echo "-")
+
+  ONLY edit files in the canonical tree.
+  NEVER touch the runtime directory.
+  NEVER run git commands yourself.
+
+----------------------------------------
+  DO / DON'T
+----------------------------------------
+
+  DO:
+    - CLAIM before editing a slice
+    - SEAL when your unit of work is complete
+    - RELEASE if you abandon a slice
+    - Use NOTE for context the daemon should log
+    - Use ASK when you need a decision from the human
+
+  DON'T:
+    - Run git add/commit/push yourself
+    - Edit the runtime directory
+    - Edit .github/workflows/ without consent
+    - Modify files claimed by another worker
+    - Pick a name for your worker — use PID ($WORKER_ID)
+
+----------------------------------------
+  SHELL ALIASES
+----------------------------------------
+
+  To set up aliases in this shell:
+
+    source <(brain-checkin --aliases)
+
+  Then use:  claim, seal, release, note, ask
+
+========================================
+CHECKIN
+
+# Announce on channel
+echo "$(date +%s)  $WORKER_ID  NOTE  checked in (pid $$)" >> "$CHANNEL_LOG"

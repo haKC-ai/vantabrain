@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# brain-patrol — run micromanage patrol scan
+# Designed to run via cron/systemd timer every 5 minutes.
+# Catches untracked Claude Code sessions, orphaned branches, and Jira gaps.
+#
+# Required env:
+#   MICROMANAGE_HOME — path to the micromanage clone (default: $HOME/micromanage)
+#   MICROMANAGE_VENV_PYTHON — path to its venv python (default: $MICROMANAGE_HOME/.venv/bin/python)
+
+MICROMANAGE_HOME="${MICROMANAGE_HOME:-$HOME/micromanage}"
+VENV="${MICROMANAGE_VENV_PYTHON:-$MICROMANAGE_HOME/.venv/bin/python}"
+LOG="${VB_PATROL_LOG:-/tmp/micromanage-patrol.log}"
+
+exec >> "$LOG" 2>&1
+
+echo "--- patrol @ $(date -u +%Y-%m-%dT%H:%M:%SZ) ---"
+
+"$VENV" -c "
+import sys
+sys.path.insert(0, '$MICROMANAGE_HOME/src')
+from micromanage.config import load_config
+from micromanage.patrol import Patrol, format_report
+
+config = load_config()
+p = Patrol(config)
+report = p.patrol_once()
+print(format_report(report))
+"

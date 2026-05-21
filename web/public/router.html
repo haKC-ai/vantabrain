@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>VantaBrain Router</title>
+  <style>
+    body { background:#0b0e14; color:#e6e6e6; font-family: -apple-system, system-ui, sans-serif; margin:0; padding:24px; }
+    h1 { margin:0 0 16px; font-weight:600; }
+    .card { background:#11151c; border:1px solid #1e2530; border-radius:8px; padding:16px; margin-bottom:16px; }
+    pre { margin:0; white-space:pre-wrap; }
+    .row { display:flex; gap:12px; align-items:center; }
+    button, select { background:#1e2530; color:#e6e6e6; border:1px solid #2c3340; border-radius:4px; padding:6px 10px; cursor:pointer; }
+    button:hover { background:#2c3340; }
+    .ring { display:inline-block; width:140px; height:8px; background:#1e2530; border-radius:4px; overflow:hidden; }
+    .ring > div { height:100%; background:#4ade80; }
+    .ring.warn > div { background:#facc15; }
+    .ring.hot  > div { background:#ef4444; }
+  </style>
+</head>
+<body>
+  <h1>VantaBrain Router</h1>
+
+  <div class="card">
+    <strong>Usage</strong>
+    <pre id="usage">loading…</pre>
+  </div>
+
+  <div class="card">
+    <strong>Router state</strong>
+    <pre id="status">loading…</pre>
+  </div>
+
+  <div class="card">
+    <strong>Controls</strong>
+    <div class="row">
+      <label>Policy:</label>
+      <select id="policy">
+        <option value="code">code</option>
+        <option value="plan">plan</option>
+        <option value="review">review</option>
+      </select>
+      <button onclick="setPolicy()">apply</button>
+      <button onclick="forceHandoff()">hand off now</button>
+    </div>
+  </div>
+
+<script>
+async function refresh() {
+  document.getElementById("usage").textContent  = await (await fetch("api/router/usage")).text();
+  document.getElementById("status").textContent = await (await fetch("api/router/status")).text();
+}
+async function setPolicy() {
+  const p = document.getElementById("policy").value;
+  await fetch("api/router/policy", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ policy: p }) });
+  refresh();
+}
+async function forceHandoff() {
+  if (!confirm("Force handoff to other Claude account?")) return;
+  await fetch("api/router/handoff", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reason: "manual-dashboard" }) });
+  refresh();
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

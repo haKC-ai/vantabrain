@@ -1,0 +1,17 @@
+{
+  "name": "vantabrain-auth",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "hono": "4.7.0",
+    "otpauth": "9.4.0",
+    "jose": "6.0.0",
+    "pg": "8.13.1",
+    "qrcode": "1.5.4"
+  }
+}

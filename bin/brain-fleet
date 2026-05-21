@@ -1,0 +1,1352 @@
+#!/usr/bin/env bash
+# brain-fleet — Fleet management for Claude Code across local + remote machines
+#
+# Usage:
+#   vantabrain scan [--local] [--remote] [--all]
+#   vantabrain inventory
+#   vantabrain enroll <host|path|all> [--yes]
+#   vantabrain harvest [host|path|all]
+#   vantabrain unenroll <host|path> [--yes] [--purge]
+#   vantabrain fleet
+
+set -euo pipefail
+
+# ── resolve brain home ────────────────────────────────────────────────────────
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+FLEET_DIR="$BRAIN_HOME/fleet"
+INVENTORY="$FLEET_DIR/inventory.json"
+LOCAL_INVENTORY="$FLEET_DIR/inventory-$(hostname -s).json"
+HARVEST_DIR="$FLEET_DIR/harvested"
+SSH_CONFIG="${SSH_CONFIG:-$HOME/.ssh/config}"
+SSH_TIMEOUT=5
+
+# ── colors ────────────────────────────────────────────────────────────────────
+R='\033[0;31m' G='\033[0;32m' Y='\033[0;33m' B='\033[0;34m' C='\033[0;36m' N='\033[0m' BOLD='\033[1m'
+info()  { echo -e "${B}==>${N} $*"; }
+ok()    { echo -e " ${G}[ok]${N} $*"; }
+warn()  { echo -e " ${Y}[!]${N} $*"; }
+err()   { echo -e " ${R}[err]${N} $*"; }
+ask()   { echo -en "${C}?${N} $* "; }
+header(){ echo -e "\n${BOLD}$*${N}"; echo -e "${BOLD}$(printf '═%.0s' $(seq 1 ${#1}))${N}"; }
+
+# ── flags ─────────────────────────────────────────────────────────────────────
+YES=false
+PURGE=false
+SCOPE="all"  # local, remote, all
+CMD="${1:-help}"
+shift || true
+
+for arg in "$@"; do
+  case "$arg" in
+    --yes|-y)       YES=true ;;
+    --purge)        PURGE=true ;;
+    --local)        SCOPE="local" ;;
+    --remote)       SCOPE="remote" ;;
+    --all)          SCOPE="all" ;;
+  esac
+done
+
+# positional target (for enroll/unenroll/harvest)
+TARGET=""
+for arg in "$@"; do
+  case "$arg" in
+    --*) ;; # skip flags
+    *)   TARGET="$arg" ;;
+  esac
+done
+
+# ── ensure fleet dir exists ───────────────────────────────────────────────────
+mkdir -p "$FLEET_DIR" "$HARVEST_DIR"
+
+# ── JSON helpers (no jq dependency — python3 for safe JSON) ──────────────────
+
+write_inventory() {
+  # $1 = JSON string to write
+  echo "$1" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+print(json.dumps(data, indent=2))
+" > "$INVENTORY"
+}
+
+read_inventory() {
+  if [ -f "$INVENTORY" ]; then
+    cat "$INVENTORY"
+  else
+    echo '{"version":1,"last_scan":"never","local":[],"remote":[]}'
+  fi
+}
+
+# ── SSH config parser ─────────────────────────────────────────────────────────
+parse_ssh_hosts() {
+  # Returns: host|hostname|user lines
+  [ -f "$SSH_CONFIG" ] || return
+
+  local current_host="" current_hostname="" current_user=""
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # strip comments and leading whitespace
+    line="${line%%#*}"
+    line="$(echo "$line" | sed 's/^[[:space:]]*//')"
+    [ -z "$line" ] && continue
+
+    local key val
+    key="$(echo "$line" | awk '{print $1}')"
+    val="$(echo "$line" | awk '{$1=""; print}' | sed 's/^[[:space:]]*//')"
+
+    case "$key" in
+      Host)
+        # emit previous entry
+        if [ -n "$current_host" ] && [ -n "$current_hostname" ]; then
+          # skip wildcard hosts and git-only hosts
+          if [[ "$current_host" != *"*"* ]] && [[ "$current_host" != git.* ]]; then
+            echo "${current_host}|${current_hostname}|${current_user:-root}"
+          fi
+        fi
+        # handle "Host alias1 - alias2" or "Host alias1 alias2"
+        current_host="$(echo "$val" | awk '{print $1}')"
+        current_hostname=""
+        current_user=""
+        ;;
+      HostName) current_hostname="$val" ;;
+      User)     current_user="$val" ;;
+    esac
+  done < "$SSH_CONFIG"
+
+  # emit last entry
+  if [ -n "$current_host" ] && [ -n "$current_hostname" ]; then
+    if [[ "$current_host" != *"*"* ]] && [[ "$current_host" != git.* ]]; then
+      echo "${current_host}|${current_hostname}|${current_user:-root}"
+    fi
+  fi
+}
+
+# ── local scan ────────────────────────────────────────────────────────────────
+scan_local() {
+  info "Scanning local filesystem for projects (.claude/ and .git/)..." >&2
+
+  local SCAN_DIRS=("$HOME")
+  for d in Projects projects repos src code dev work Desktop Documents Downloads Repositories; do
+    [ -d "$HOME/$d" ] && SCAN_DIRS+=("$HOME/$d")
+  done
+
+  local SEEN_LIST=""
+  local TSV_FILE
+  TSV_FILE=$(mktemp)
+
+  # Collect all project dirs into a temp file (deduped), then inspect each
+  local DIRS_FILE
+  DIRS_FILE=$(mktemp)
+
+  for scandir in "${SCAN_DIRS[@]}"; do
+    # Common prune list: third-party tools, package managers, build artifacts
+    local PRUNE_ARGS=(
+      -name "node_modules" -prune -o
+      -name ".vscode" -prune -o
+      -name ".vscode-server" -prune -o
+      -name "venv" -prune -o
+      -name ".venv" -prune -o
+      -name "__pycache__" -prune -o
+      -name ".cache" -prune -o
+      -name ".npm" -prune -o
+      -name ".cargo" -prune -o
+      -name ".rustup" -prune -o
+      -name "Library" -prune -o
+      -name ".Trash" -prune -o
+      -name ".gradle" -prune -o
+      -name "vendor" -prune -o
+      -name "site-packages" -prune -o
+      -name ".fzf" -prune -o
+      -name ".oh-my-zsh" -prune -o
+      -name ".nvm" -prune -o
+      -name ".pyenv" -prune -o
+      -name ".rbenv" -prune -o
+      -name ".asdf" -prune -o
+      -name ".tmux" -prune -o
+      -name ".config" -prune -o
+      -name ".local" -prune -o
+    )
+
+    # Pass 1: .claude dirs
+    (find "$scandir" -maxdepth 5 -type d \
+      "${PRUNE_ARGS[@]}" \
+      -name ".claude" -type d -print \
+      2>/dev/null | while IFS= read -r d; do dirname "$d"; done >> "$DIRS_FILE") || true
+
+    # Pass 2: .git dirs (catches repos without .claude)
+    (find "$scandir" -maxdepth 5 -type d \
+      "${PRUNE_ARGS[@]}" \
+      -name ".git" -type d -print \
+      2>/dev/null | while IFS= read -r d; do dirname "$d"; done >> "$DIRS_FILE") || true
+  done
+
+  # Pass 3: ~/.claude/projects/ entries (catches dirs where Claude Code was used
+  #          but that have no .claude/ or .git/ inside the project dir itself)
+  if [ -d "$HOME/.claude/projects" ]; then
+    for entry in "$HOME/.claude/projects"/*/; do
+      local dirname
+      dirname=$(basename "$entry")
+      # Convert mangled path back: -Users-foo-bar → /Users/foo/bar
+      local real_path
+      real_path=$(echo "$dirname" | sed 's/^-/\//; s/-/\//g')
+      # Skip home, brain home, and generic top-level dirs (Downloads, Desktop, etc.)
+      if [ -d "$real_path" ] && [ "$real_path" != "$HOME" ] && [ "$real_path" != "$BRAIN_HOME" ]; then
+        local base
+        base=$(basename "$real_path")
+        local parent
+        parent=$(dirname "$real_path")
+        # Skip if it's a generic dir directly under $HOME
+        case "$base" in
+          Downloads|Desktop|Documents|Library|Music|Pictures|Movies|Public) [ "$parent" = "$HOME" ] && continue ;;
+        esac
+        echo "$real_path" >> "$DIRS_FILE"
+      fi
+    done
+  fi
+
+  # Dedup project dirs
+  local UNIQUE_FILE
+  UNIQUE_FILE=$(mktemp)
+  sort -u "$DIRS_FILE" > "$UNIQUE_FILE"
+  rm -f "$DIRS_FILE"
+
+  # Inspect each project via python (faster than bash loop, handles escaping)
+  python3 -c "
+import os, sys, subprocess, json
+
+brain_home = sys.argv[1]
+tsv_file = sys.argv[2]
+dirs_file = sys.argv[3]
+
+out = open(tsv_file, 'w')
+for line in open(dirs_file):
+    proj_dir = line.strip()
+    if not proj_dir or proj_dir == brain_home or proj_dir == os.path.expanduser('~'):
+        continue
+
+    name = os.path.basename(proj_dir)
+    has_claude_md = os.path.isfile(os.path.join(proj_dir, 'CLAUDE.md'))
+    is_git = os.path.isdir(os.path.join(proj_dir, '.git'))
+    has_hook = os.path.isfile(os.path.join(proj_dir, '.git', 'hooks', 'pre-commit'))
+    has_settings = os.path.isfile(os.path.join(proj_dir, '.claude', 'settings.json'))
+    has_local_settings = os.path.isfile(os.path.join(proj_dir, '.claude', 'settings.local.json'))
+    has_agents = os.path.isdir(os.path.join(proj_dir, '.claude', 'agents'))
+    claude_md_current = False
+    if has_claude_md:
+        try:
+            a = open(os.path.join(proj_dir, 'CLAUDE.md')).read()
+            # A project CLAUDE.md is "current" if it has the vb-stub marker
+            # (project-specific content) OR matches the kernel exactly (legacy)
+            if 'vb-stub' in a:
+                claude_md_current = True
+            else:
+                brain_claude = os.path.join(brain_home, '_claude', 'CLAUDE.md')
+                if os.path.isfile(brain_claude):
+                    b = open(brain_claude).read()
+                    claude_md_current = (a == b)
+        except: pass
+
+    # Description from README
+    description = ''
+    for readme in ['README.md', 'README', 'readme.md']:
+        rpath = os.path.join(proj_dir, readme)
+        if os.path.isfile(rpath):
+            try:
+                for rline in open(rpath):
+                    rline = rline.strip()
+                    if rline and not rline.startswith('#') and not rline.startswith('[') and not rline.startswith('>'):
+                        description = rline[:120]
+                        break
+            except: pass
+            break
+
+    # Git remote
+    git_remote = ''
+    if is_git:
+        try:
+            git_remote = subprocess.check_output(
+                ['git', '-C', proj_dir, 'remote', 'get-url', 'origin'],
+                timeout=2, stderr=subprocess.DEVNULL
+            ).decode().strip()
+        except: pass
+
+    b = lambda v: 'true' if v else 'false'
+    fields = [name, proj_dir, b(has_claude_md), b(claude_md_current), b(is_git),
+              b(has_hook), b(has_settings), b(has_local_settings), b(has_agents),
+              description.replace('\t', ' '), git_remote]
+    out.write('\t'.join(fields) + '\n')
+
+out.close()
+" "$BRAIN_HOME" "$TSV_FILE" "$UNIQUE_FILE"
+
+  rm -f "$UNIQUE_FILE"
+
+  # convert TSV to JSON via python (handles escaping properly)
+  python3 -c "
+import json, sys
+results = []
+for line in open(sys.argv[1]):
+    parts = line.strip().split('\t')
+    if len(parts) < 9: continue
+    entry = {
+        'name': parts[0], 'path': parts[1], 'type': 'local',
+        'has_claude_md': parts[2] == 'true', 'claude_md_current': parts[3] == 'true',
+        'is_git': parts[4] == 'true', 'has_hook': parts[5] == 'true',
+        'has_settings': parts[6] == 'true', 'has_local_settings': parts[7] == 'true',
+        'has_agents': parts[8] == 'true',
+        'description': parts[9] if len(parts) > 9 else '',
+        'git_remote': parts[10] if len(parts) > 10 else '',
+    }
+    results.append(entry)
+print(json.dumps(results))
+" "$TSV_FILE"
+
+  rm -f "$TSV_FILE"
+}
+
+# ── remote scan (single host) ────────────────────────────────────────────────
+scan_remote_host() {
+  local host="$1" hostname="$2" user="$3"
+
+  # test connectivity first
+  if ! ssh -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+    "$host" "echo ok" >/dev/null 2>&1; then
+    echo "{\"host\":\"$host\",\"hostname\":\"$hostname\",\"user\":\"$user\",\"reachable\":false}"
+    return
+  fi
+
+  # run discovery script on remote
+  local remote_data
+  remote_data=$(ssh -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=yes "$host" bash -s <<'REMOTE_SCRIPT'
+    # ── remote discovery ──
+    CLAUDE_BIN=""
+    CLAUDE_VER=""
+    HAS_CENTRAL_CLAUDE="false"
+    HAS_CLAUDE_MD="false"
+    HAS_SETTINGS="false"
+    HAS_AGENTS="false"
+    HAS_BRAIN_MCP="false"
+    GIT_NAME=""
+    GIT_EMAIL=""
+    PROJECTS=""
+
+    # find claude binary
+    for p in "$HOME/.local/bin/claude" "/usr/local/bin/claude" "$HOME/.claude/local/claude"; do
+      if [ -x "$p" ]; then
+        CLAUDE_BIN="$p"
+        CLAUDE_VER=$("$p" --version 2>/dev/null || echo "unknown")
+        break
+      fi
+    done
+
+    # central .claude dir
+    if [ -d "$HOME/.claude" ]; then
+      HAS_CENTRAL_CLAUDE="true"
+      [ -f "$HOME/.claude/settings.json" ] && HAS_SETTINGS="true"
+      [ -f "$HOME/.claude/CLAUDE.md" ] || [ -L "$HOME/.claude/CLAUDE.md" ] && HAS_CLAUDE_MD="true"
+      [ -d "$HOME/.claude/agents" ] && HAS_AGENTS="true"
+
+      # check for brain MCP in settings
+      if [ -f "$HOME/.claude/settings.json" ]; then
+        grep -q "obsidian-brain\|vantabrain\|brain" "$HOME/.claude/settings.json" 2>/dev/null && HAS_BRAIN_MCP="true"
+      fi
+    fi
+
+    # git identity
+    GIT_NAME=$(git config --global user.name 2>/dev/null || echo "")
+    GIT_EMAIL=$(git config --global user.email 2>/dev/null || echo "")
+
+    # find project-level .claude dirs AND CLAUDE.md files (some projects have CLAUDE.md but no .claude/)
+    PROJECTS=$(
+      {
+        # Method 1: .claude directories
+        find "$HOME" -maxdepth 4 -type d \
+          -name "node_modules" -prune -o \
+          -name ".cache" -prune -o \
+          -name ".local" -prune -o \
+          -name "venv" -prune -o \
+          -name ".venv" -prune -o \
+          -name ".claude" -type d -print \
+          2>/dev/null | while read -r d; do
+            proj="$(dirname "$d")"
+            [[ "$proj" == "$HOME" ]] && continue
+            echo "$proj"
+          done
+        # Method 2: CLAUDE.md files (catches projects without .claude/)
+        find "$HOME" -maxdepth 4 -type f -name "CLAUDE.md" \
+          -not -path "*/.claude/*" -not -path "*/node_modules/*" \
+          -not -path "*/.cache/*" -not -path "*/VantaBrain/*" \
+          2>/dev/null | while read -r f; do
+            proj="$(dirname "$f")"
+            [[ "$proj" == "$HOME" ]] && continue
+            echo "$proj"
+          done
+      } | sort -u | while read -r proj; do
+        name="$(basename "$proj")"
+        has_md="false"
+        [ -f "$proj/CLAUDE.md" ] && has_md="true"
+        echo "$name|$proj|$has_md"
+      done
+    )
+
+    # output as parseable block
+    echo "CLAUDE_BIN=$CLAUDE_BIN"
+    echo "CLAUDE_VER=$CLAUDE_VER"
+    echo "HAS_CENTRAL_CLAUDE=$HAS_CENTRAL_CLAUDE"
+    echo "HAS_CLAUDE_MD=$HAS_CLAUDE_MD"
+    echo "HAS_SETTINGS=$HAS_SETTINGS"
+    echo "HAS_AGENTS=$HAS_AGENTS"
+    echo "HAS_BRAIN_MCP=$HAS_BRAIN_MCP"
+    echo "GIT_NAME=$GIT_NAME"
+    echo "GIT_EMAIL=$GIT_EMAIL"
+    echo "---PROJECTS---"
+    echo "$PROJECTS"
+REMOTE_SCRIPT
+  ) 2>/dev/null
+
+  if [ -z "$remote_data" ]; then
+    echo "{\"host\":\"$host\",\"hostname\":\"$hostname\",\"user\":\"$user\",\"reachable\":true,\"error\":\"empty response\"}"
+    return
+  fi
+
+  # parse remote data
+  local claude_bin claude_ver has_central has_md has_settings has_agents has_mcp git_name git_email
+  claude_bin=$(echo "$remote_data" | grep "^CLAUDE_BIN=" | cut -d= -f2-)
+  claude_ver=$(echo "$remote_data" | grep "^CLAUDE_VER=" | cut -d= -f2-)
+  has_central=$(echo "$remote_data" | grep "^HAS_CENTRAL_CLAUDE=" | cut -d= -f2-)
+  has_md=$(echo "$remote_data" | grep "^HAS_CLAUDE_MD=" | cut -d= -f2-)
+  has_settings=$(echo "$remote_data" | grep "^HAS_SETTINGS=" | cut -d= -f2-)
+  has_agents=$(echo "$remote_data" | grep "^HAS_AGENTS=" | cut -d= -f2-)
+  has_mcp=$(echo "$remote_data" | grep "^HAS_BRAIN_MCP=" | cut -d= -f2-)
+  git_name=$(echo "$remote_data" | grep "^GIT_NAME=" | cut -d= -f2-)
+  git_email=$(echo "$remote_data" | grep "^GIT_EMAIL=" | cut -d= -f2-)
+
+  # parse projects into JSON lines
+  local projects_raw
+  projects_raw=$(echo "$remote_data" | sed -n '/---PROJECTS---/,$ p' | tail -n +2)
+
+  # build projects JSON array safely via python
+  local projects_json
+  projects_json=$(python3 -c "
+import json, sys
+lines = sys.argv[1].strip().splitlines() if sys.argv[1].strip() else []
+projects = []
+for line in lines:
+    parts = line.split('|', 2)
+    if len(parts) >= 3:
+        projects.append({'name': parts[0], 'path': parts[1], 'has_claude_md': parts[2] == 'true'})
+print(json.dumps(projects))
+" "$projects_raw")
+
+  python3 -c "
+import json, sys
+data = {
+    'host': sys.argv[1],
+    'hostname': sys.argv[2],
+    'user': sys.argv[3],
+    'reachable': True,
+    'claude_bin': sys.argv[4],
+    'claude_version': sys.argv[5],
+    'has_central_claude': sys.argv[6] == 'true',
+    'has_claude_md': sys.argv[7] == 'true',
+    'has_settings': sys.argv[8] == 'true',
+    'has_agents': sys.argv[9] == 'true',
+    'has_brain_mcp': sys.argv[10] == 'true',
+    'git_name': sys.argv[11],
+    'git_email': sys.argv[12],
+    'projects': json.loads(sys.argv[13]) if sys.argv[13] else []
+}
+print(json.dumps(data))
+" "$host" "$hostname" "$user" "${claude_bin:-none}" "${claude_ver:-none}" "${has_central:-false}" "${has_md:-false}" "${has_settings:-false}" "${has_agents:-false}" "${has_mcp:-false}" "${git_name}" "${git_email}" "$projects_json"
+}
+
+# ── remote scan (all hosts, parallel) ─────────────────────────────────────────
+scan_remote() {
+  info "Scanning remote hosts from $SSH_CONFIG..." >&2
+
+  local HOSTS=()
+  while IFS='|' read -r host hostname user; do
+    HOSTS+=("$host|$hostname|$user")
+  done < <(parse_ssh_hosts)
+
+  if [ ${#HOSTS[@]} -eq 0 ]; then
+    warn "No SSH hosts found in $SSH_CONFIG" >&2
+    echo "[]"
+    return
+  fi
+
+  info "Found ${#HOSTS[@]} SSH hosts, scanning in parallel..." >&2
+
+  local SCAN_TMPDIR
+  SCAN_TMPDIR=$(mktemp -d)
+  local pids=()
+
+  for entry in "${HOSTS[@]}"; do
+    IFS='|' read -r host hostname user <<< "$entry"
+    echo -ne "  ${C}->${N} $host ($hostname)..." >&2
+    (
+      scan_remote_host "$host" "$hostname" "$user" > "$SCAN_TMPDIR/$host.json" 2>/dev/null
+    ) &
+    pids+=($!)
+    echo "" >&2
+  done
+
+  # wait for all
+  for pid in "${pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+
+  # collect results
+  local json="["
+  local first=true
+  for entry in "${HOSTS[@]}"; do
+    IFS='|' read -r host hostname user <<< "$entry"
+    if [ -f "$SCAN_TMPDIR/$host.json" ]; then
+      $first && first=false || json="$json,"
+      json="$json$(cat "$SCAN_TMPDIR/$host.json")"
+    fi
+  done
+  json="$json]"
+
+  rm -rf "$SCAN_TMPDIR"
+  echo "$json"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: scan
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_scan() {
+  header "vantabrain scan ($SCOPE)"
+
+  local LOCAL_TMP REMOTE_TMP
+  LOCAL_TMP=$(mktemp)
+  REMOTE_TMP=$(mktemp)
+  echo "[]" > "$LOCAL_TMP"
+  echo "[]" > "$REMOTE_TMP"
+  trap 'rm -f "${LOCAL_TMP:-}" "${REMOTE_TMP:-}"' EXIT
+
+  if [ "$SCOPE" = "local" ] || [ "$SCOPE" = "all" ]; then
+    scan_local > "$LOCAL_TMP"
+  fi
+
+  if [ "$SCOPE" = "remote" ] || [ "$SCOPE" = "all" ]; then
+    scan_remote > "$REMOTE_TMP"
+  fi
+
+  local ts machine
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  machine=$(hostname -s 2>/dev/null || echo unknown)
+
+  # Write per-machine inventory (prevents git sync overwrites)
+  local MACHINE_INVENTORY="$FLEET_DIR/inventory-${machine}.json"
+  python3 -c "
+import json
+with open('$LOCAL_TMP') as f: local = json.load(f)
+with open('$REMOTE_TMP') as f: remote = json.load(f)
+inv = {'version': 1, 'last_scan': '$ts', 'machine': '$machine', 'local': local, 'remote': remote}
+with open('$MACHINE_INVENTORY', 'w') as f: json.dump(inv, f, indent=2)
+# Also write merged inventory.json for backwards compat
+import glob, os
+all_local = []
+all_remote = []
+for f in glob.glob(os.path.join('$FLEET_DIR', 'inventory-*.json')):
+    with open(f) as fh:
+        d = json.load(fh)
+        m = d.get('machine', 'unknown')
+        for p in d.get('local', []):
+            p['machine'] = m
+        all_local.extend(d.get('local', []))
+        all_remote.extend(d.get('remote', []))
+# Dedup remotes by host
+seen_hosts = set()
+deduped_remote = []
+for r in all_remote:
+    if r.get('host') not in seen_hosts:
+        seen_hosts.add(r.get('host'))
+        deduped_remote.append(r)
+merged = {'version': 1, 'last_scan': '$ts', 'machine': '$machine', 'local': all_local, 'remote': deduped_remote}
+with open('$INVENTORY', 'w') as f: json.dump(merged, f, indent=2)
+"
+
+  rm -f "$LOCAL_TMP" "$REMOTE_TMP"
+  ok "Inventory written to $INVENTORY"
+
+  # Sync to Neon Postgres (if .env exists)
+  if [ -f "$BRAIN_HOME/.env" ] && command -v node >/dev/null 2>&1; then
+    node "$BRAIN_HOME/bin/brain-db-sync" all >/dev/null 2>&1 &
+  fi
+
+  # display summary
+  cmd_inventory
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: inventory
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_inventory() {
+  if [ ! -f "$INVENTORY" ]; then
+    warn "No inventory found. Run: vantabrain scan --all"
+    return 1
+  fi
+
+  python3 -c "
+import json, sys, os
+
+INVENTORY_PATH = '$INVENTORY'
+G = '\033[0;32m'; Y = '\033[0;33m'; R = '\033[0;31m'; C = '\033[0;36m'; N = '\033[0m'; B = '\033[1m'
+
+with open(INVENTORY_PATH) as f:
+    inv = json.load(f)
+
+print(f'\n{B}Fleet Inventory{N}  (scanned: {inv.get(\"last_scan\",\"never\")}  machine: {inv.get(\"machine\",\"?\")})')
+print('=' * 70)
+
+local_items = inv.get('local', [])
+if local_items:
+    enrolled = [i for i in local_items if i.get('has_claude_md')]
+    stale    = [i for i in enrolled if not i.get('claude_md_current')]
+    needs    = [i for i in local_items if not i.get('has_claude_md')]
+
+    print(f'\n{B}Local Projects ({len(local_items)}){N}')
+    print(f'  Enrolled: {G}{len(enrolled)}{N}  Stale CLAUDE.md: {Y}{len(stale)}{N}  Needs enrollment: {R}{len(needs)}{N}')
+    print()
+
+    for item in sorted(local_items, key=lambda x: (not x.get('has_claude_md', False), x['name'])):
+        status = f'{G}[ok]{N}' if item.get('has_claude_md') else f'{Y}[!]{N}'
+        note = ''
+        if item.get('has_claude_md') and not item.get('claude_md_current'):
+            note = f'{Y}(stale){N}'
+        git  = 'yes' if item.get('is_git') else 'no '
+        hook = 'yes' if item.get('has_hook') else 'no '
+        sett = 'yes' if (item.get('has_local_settings') or item.get('has_settings')) else 'no '
+        print(f'  {status}  {item[\"name\"]:<28s} git={git}  hook={hook}  settings={sett}  {note}')
+
+remote_items = inv.get('remote', [])
+if remote_items:
+    reachable   = [i for i in remote_items if i.get('reachable')]
+    has_claude  = [i for i in reachable if i.get('claude_bin','none') != 'none']
+    unreachable = [i for i in remote_items if not i.get('reachable')]
+
+    print(f'\n{B}Remote Hosts ({len(remote_items)}){N}')
+    print(f'  Reachable: {G}{len(reachable)}{N}  Has Claude: {C}{len(has_claude)}{N}  Unreachable: {R}{len(unreachable)}{N}')
+    print()
+
+    for item in remote_items:
+        host = item['host']
+        if not item.get('reachable'):
+            print(f'  {R}[err]{N}  {host:<25s} unreachable')
+            continue
+
+        cv   = item.get('claude_version','none')
+        md   = 'yes' if item.get('has_claude_md') else 'no'
+        mcp  = 'yes' if item.get('has_brain_mcp') else 'no'
+        agt  = 'yes' if item.get('has_agents') else 'no'
+        pn   = len(item.get('projects',[]))
+        gid  = item.get('git_name','')
+
+        icon = f'{G}[ok]{N}' if (md == 'yes' and mcp == 'yes') else f'{Y}[!]{N}'
+        print(f'  {icon}  {host:<25s} claude={cv:<12s} md={md}  mcp={mcp}  agents={agt}  projects={pn}  git={gid}')
+
+        for proj in item.get('projects', []):
+            ps = f'{G}[ok]{N}' if proj.get('has_claude_md') else f'{Y}[!]{N}'
+            print(f'       {ps} {proj[\"name\"]} ({proj[\"path\"]})')
+
+print()
+"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: enroll
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_enroll() {
+  if [ -z "$TARGET" ]; then
+    err "Usage: vantabrain enroll <host|path|all> [--yes]"
+    return 1
+  fi
+
+  header "vantabrain enroll: $TARGET"
+
+  if [ "$TARGET" = "all" ]; then
+    enroll_all
+    return
+  fi
+
+  # is it a local path?
+  if [ -d "$TARGET" ] || [ -d "$TARGET/.claude" ]; then
+    enroll_local "$TARGET"
+    return
+  fi
+
+  # is it an SSH host?
+  local found=false
+  while IFS='|' read -r host hostname user; do
+    if [ "$host" = "$TARGET" ]; then
+      enroll_remote "$host"
+      found=true
+      break
+    fi
+  done < <(parse_ssh_hosts)
+
+  if ! $found; then
+    err "Target '$TARGET' is not a local path or SSH host"
+    return 1
+  fi
+}
+
+enroll_local() {
+  local proj_dir="$1"
+  local name
+  name="$(basename "$proj_dir")"
+
+  if [ ! -d "$proj_dir/.claude" ]; then
+    info "Creating .claude/ in $name"
+    mkdir -p "$proj_dir/.claude"
+  fi
+
+  info "Enrolling local project: $name ($proj_dir)"
+
+  # CLAUDE.md — project-specific stub only
+  # The global kernel lives at ~/.claude/CLAUDE.md and is loaded automatically.
+  # Project CLAUDE.md files should contain ONLY project-specific context.
+  # Never copy the full kernel into project files — it causes 18KB+ duplication.
+  if [ ! -f "$proj_dir/CLAUDE.md" ]; then
+    cat > "$proj_dir/CLAUDE.md" <<STUBEOF
+# $name
+<!-- vb-stub: v3 -->
+
+> Inherits the global kernel at \`~/.claude/CLAUDE.md\`. This file is for **project-specific** context only.
+
+## Project context
+
+(Add project-specific notes here — architecture, deploy targets, conventions.)
+STUBEOF
+    ok "CLAUDE.md stub installed (project-specific only, kernel inherited)"
+  elif grep -q "vb-stub" "$proj_dir/CLAUDE.md" 2>/dev/null; then
+    ok "CLAUDE.md has project-specific stub (not overwriting)"
+  elif [ "$(wc -l < "$proj_dir/CLAUDE.md")" -gt 100 ]; then
+    warn "CLAUDE.md is large ($(wc -l < "$proj_dir/CLAUDE.md") lines) — may be a kernel copy. Skipping to preserve project context."
+  else
+    ok "CLAUDE.md exists (preserving as-is)"
+  fi
+
+  # pre-commit hook
+  if [ -d "$proj_dir/.git" ]; then
+    local hook_src="$HOME/.git-templates/hooks/pre-commit"
+    if [ -f "$hook_src" ]; then
+      mkdir -p "$proj_dir/.git/hooks"
+      cp "$hook_src" "$proj_dir/.git/hooks/pre-commit"
+      chmod +x "$proj_dir/.git/hooks/pre-commit"
+      ok "Pre-commit hook installed"
+    else
+      warn "No hook template found at $hook_src"
+    fi
+  fi
+
+  # MCP server config — ensure project can call VantaBrain tools
+  local settings_file="$proj_dir/.claude/settings.local.json"
+  info "Configuring VantaBrain MCP server in $settings_file"
+  python3 -c "
+import json, os, sys
+
+settings_path = sys.argv[1]
+brain_home = sys.argv[2]
+
+vantabrain_config = {
+    'command': 'node',
+    'args': [os.path.join(brain_home, 'mcp', 'server.js')],
+    'env': {
+        'BRAIN_HOME': brain_home
+    }
+}
+
+settings = {}
+if os.path.isfile(settings_path):
+    with open(settings_path, 'r') as f:
+        try:
+            settings = json.load(f)
+        except json.JSONDecodeError:
+            settings = {}
+
+if 'mcpServers' not in settings:
+    settings['mcpServers'] = {}
+
+settings['mcpServers']['vantabrain'] = vantabrain_config
+
+with open(settings_path, 'w') as f:
+    json.dump(settings, f, indent=2)
+    f.write('\n')
+" "$settings_file" "$BRAIN_HOME"
+
+  if [ $? -eq 0 ]; then
+    ok "VantaBrain MCP server configured"
+  else
+    err "Failed to configure MCP server in settings.local.json"
+  fi
+}
+
+enroll_remote() {
+  local host="$1"
+  info "Enrolling remote host: $host"
+
+  # test connectivity
+  if ! ssh -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=yes "$host" "echo ok" >/dev/null 2>&1; then
+    err "$host is unreachable"
+    return 1
+  fi
+
+  # check if claude is installed
+  local has_claude
+  has_claude=$(ssh -o ConnectTimeout=$SSH_TIMEOUT "$host" "command -v claude >/dev/null 2>&1 && echo yes || echo no")
+
+  if [ "$has_claude" = "no" ]; then
+    warn "Claude Code not installed on $host"
+    if ! $YES; then
+      ask "Skip or install Claude Code on $host? [skip/install]"
+      read -r reply
+      if [ "$reply" != "install" ]; then
+        warn "Skipped $host"
+        return
+      fi
+    fi
+    info "Installing Claude Code on $host..."
+    ssh "$host" 'curl -fsSL https://claude.ai/install.sh | bash' 2>&1 | while read -r line; do
+      echo "  [$host] $line"
+    done
+  fi
+
+  # push CLAUDE.md
+  info "Pushing CLAUDE.md..."
+  ssh "$host" "mkdir -p ~/.claude"
+  ssh "$host" "[ -f ~/.claude/CLAUDE.md ] && cp ~/.claude/CLAUDE.md ~/.claude/CLAUDE.md.bak"
+  scp -q "$BRAIN_HOME/_claude/CLAUDE.md" "$host:~/.claude/CLAUDE.md"
+  ok "CLAUDE.md deployed"
+
+  # push settings.json (adapted — remove local MCP paths)
+  if [ -f "$BRAIN_HOME/_claude/settings.template.json" ]; then
+    info "Pushing settings.json..."
+    # adapt template: replace local BRAIN_HOME with remote path
+    local remote_home
+    remote_home=$(ssh "$host" 'echo $HOME')
+    local settings_tmp
+    settings_tmp=$(mktemp)
+    python3 -c "
+import json
+with open('$BRAIN_HOME/_claude/settings.template.json') as f:
+    s = json.load(f)
+# update paths for remote
+if 'mcpServers' in s:
+    for name, cfg in s['mcpServers'].items():
+        if isinstance(cfg, dict) and 'command' in cfg:
+            for i, a in enumerate(cfg.get('args',[])):
+                if '/Users/' in str(a) or '/home/' in str(a):
+                    cfg['args'][i] = a.replace('$BRAIN_HOME', '$remote_home/VantaBrain')
+if 'env' in s:
+    s['env']['BRAIN_HOME'] = '$remote_home/VantaBrain'
+    s['env']['BRAIN_VAULT'] = '$remote_home/VantaBrain'
+print(json.dumps(s, indent=2))
+" > "$settings_tmp"
+    ssh "$host" "[ -f ~/.claude/settings.json ] && cp ~/.claude/settings.json ~/.claude/settings.json.bak"
+    scp -q "$settings_tmp" "$host:~/.claude/settings.json"
+    rm -f "$settings_tmp"
+    ok "settings.json deployed (paths adapted for $host)"
+  fi
+
+  # push agents
+  if [ -d "$BRAIN_HOME/_claude/agents" ]; then
+    info "Pushing agents..."
+    ssh "$host" "mkdir -p ~/.claude/agents"
+    scp -q "$BRAIN_HOME/_claude/agents/"*.md "$host:~/.claude/agents/" 2>/dev/null
+    ok "Agents deployed"
+  fi
+
+  # Optionally set git identity on the remote host. Caller must provide both
+  # VB_GIT_NAME and VB_GIT_EMAIL env vars; otherwise this step is skipped so
+  # we never overwrite a host's existing identity with a default.
+  if [ -n "${VB_GIT_NAME:-}" ] && [ -n "${VB_GIT_EMAIL:-}" ]; then
+    info "Setting git identity to $VB_GIT_NAME <$VB_GIT_EMAIL>..."
+    ssh "$host" "
+      cur_name=\$(git config --global user.name 2>/dev/null || true)
+      cur_email=\$(git config --global user.email 2>/dev/null || true)
+      if [ -z \"\$cur_name\" ] || [ \"\$cur_name\" = '$VB_GIT_NAME' ]; then
+        git config --global user.name '$VB_GIT_NAME'
+      else
+        echo \"WARN: git user.name already set to '\$cur_name' — not overwriting\"
+      fi
+      if [ -z \"\$cur_email\" ] || [ \"\$cur_email\" = '$VB_GIT_EMAIL' ]; then
+        git config --global user.email '$VB_GIT_EMAIL'
+      else
+        echo \"WARN: git user.email already set to '\$cur_email' — not overwriting\"
+      fi
+    "
+    ok "Git identity checked/set"
+  else
+    info "Skipping git identity (VB_GIT_NAME/VB_GIT_EMAIL unset)"
+  fi
+
+  # push pre-commit hook template
+  if [ -f "$HOME/.git-templates/hooks/pre-commit" ]; then
+    info "Pushing pre-commit hook template..."
+    ssh "$host" "mkdir -p ~/.git-templates/hooks"
+    scp -q "$HOME/.git-templates/hooks/pre-commit" "$host:~/.git-templates/hooks/pre-commit"
+    ssh "$host" "chmod +x ~/.git-templates/hooks/pre-commit && git config --global init.templateDir ~/.git-templates"
+    ok "Pre-commit hook template installed globally"
+  fi
+
+  ok "Remote enrollment complete: $host"
+}
+
+enroll_all() {
+  info "Enrolling all discovered projects and hosts..."
+
+  # Use per-machine inventory for local projects (avoids enrolling other machines' paths)
+  local inv_file="$LOCAL_INVENTORY"
+  if [ ! -f "$inv_file" ]; then
+    inv_file="$INVENTORY"
+  fi
+  if [ ! -f "$inv_file" ]; then
+    warn "No inventory. Running scan first..."
+    cmd_scan
+  fi
+
+  # enroll locals
+  python3 -c "
+import json
+with open('$inv_file') as f:
+    inv = json.load(f)
+for item in inv.get('local', []):
+    # Enroll if: no CLAUDE.md, or CLAUDE.md is stale, or no hook installed
+    if not item.get('has_claude_md') or not item.get('claude_md_current') or not item.get('has_hook'):
+        print(item['path'])
+" | while read -r ppath; do
+    if $YES; then
+      enroll_local "$ppath"
+    else
+      local name
+      name="$(basename "$ppath")"
+      ask "Enroll $name ($ppath)? [y/N]"
+      read -r reply
+      [[ "$reply" =~ ^[Yy]$ ]] && enroll_local "$ppath"
+    fi
+  done
+
+  # enroll remotes
+  python3 -c "
+import json
+with open('$INVENTORY') as f:
+    inv = json.load(f)
+for item in inv.get('remote', []):
+    if item.get('reachable') and not (item.get('has_claude_md') and item.get('has_brain_mcp')):
+        print(item['host'])
+" | while read -r rhost; do
+    if $YES; then
+      enroll_remote "$rhost"
+    else
+      ask "Enroll remote $rhost? [y/N]"
+      read -r reply
+      [[ "$reply" =~ ^[Yy]$ ]] && enroll_remote "$rhost"
+    fi
+  done
+
+  ok "Enrollment complete. Run 'vantabrain scan --all' to refresh inventory."
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: harvest
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_harvest() {
+  header "vantabrain harvest"
+
+  if [ ! -f "$INVENTORY" ]; then
+    warn "No inventory. Run: vantabrain scan --all"
+    return 1
+  fi
+
+  local ts
+  ts=$(date +"%Y%m%d_%H%M%S")
+  local harvest_run="$HARVEST_DIR/$ts"
+  mkdir -p "$harvest_run"
+
+  info "Harvesting configs from all discovered installs..."
+
+  # ── local harvest ──
+  python3 -c "
+import json
+with open('$INVENTORY') as f:
+    inv = json.load(f)
+for item in inv.get('local', []):
+    print(item['path'] + '|' + item['name'])
+" | while IFS='|' read -r ppath pname; do
+    local proj_harvest="$harvest_run/local/$pname"
+    local collected=false
+
+    # settings.local.json
+    if [ -f "$ppath/.claude/settings.local.json" ]; then
+      mkdir -p "$proj_harvest"
+      cp "$ppath/.claude/settings.local.json" "$proj_harvest/settings.local.json"
+      collected=true
+    fi
+
+    # CLAUDE.md (if different from VantaBrain)
+    if [ -f "$ppath/CLAUDE.md" ]; then
+      if ! diff -q "$ppath/CLAUDE.md" "$BRAIN_HOME/_claude/CLAUDE.md" >/dev/null 2>&1; then
+        mkdir -p "$proj_harvest"
+        cp "$ppath/CLAUDE.md" "$proj_harvest/CLAUDE.md"
+        collected=true
+      fi
+    fi
+
+    # .claude/settings.json (project-level, if exists)
+    if [ -f "$ppath/.claude/settings.json" ]; then
+      mkdir -p "$proj_harvest"
+      cp "$ppath/.claude/settings.json" "$proj_harvest/settings.json"
+      collected=true
+    fi
+
+    $collected && ok "Harvested: $pname"
+  done
+
+  # ── remote harvest ──
+  python3 -c "
+import json
+with open('$INVENTORY') as f:
+    inv = json.load(f)
+for item in inv.get('remote', []):
+    if item.get('reachable') and item.get('has_central_claude', item.get('has_settings', False)):
+        print(item['host'])
+" | while read -r rhost; do
+    local remote_harvest="$harvest_run/remote/$rhost"
+    mkdir -p "$remote_harvest"
+
+    info "Harvesting from $rhost..."
+    scp -q "$rhost:~/.claude/settings.json" "$remote_harvest/settings.json" 2>/dev/null && ok "  settings.json" || true
+    scp -q "$rhost:~/.claude/CLAUDE.md" "$remote_harvest/CLAUDE.md" 2>/dev/null && ok "  CLAUDE.md" || true
+    scp -q "$rhost:~/.claude/settings.local.json" "$remote_harvest/settings.local.json" 2>/dev/null || true
+
+    # grab any project-level CLAUDE.md files
+    ssh -o ConnectTimeout=$SSH_TIMEOUT "$rhost" "find ~ -maxdepth 4 -name CLAUDE.md -not -path '*/.claude/*' 2>/dev/null" | while read -r rmd; do
+      local rname
+      rname=$(ssh "$rhost" "basename \$(dirname '$rmd')")
+      mkdir -p "$remote_harvest/projects"
+      scp -q "$rhost:$rmd" "$remote_harvest/projects/${rname}_CLAUDE.md" 2>/dev/null
+    done
+
+    ok "Harvested: $rhost"
+  done
+
+  # ── generate diff report ──
+  info "Generating harvest report..."
+
+  python3 - "$harvest_run" "$BRAIN_HOME" <<'PYREPORT'
+import os, json, sys
+
+harvest_dir = sys.argv[1]
+brain_home  = sys.argv[2]
+report_lines = ["# vantabrain harvest report", f"Run: {os.path.basename(harvest_dir)}", ""]
+
+# collect all unique settings.local.json permissions
+all_permissions = {"allow": set(), "deny": set()}
+
+for root, dirs, files in os.walk(harvest_dir):
+    for f in files:
+        fpath = os.path.join(root, f)
+        relpath = os.path.relpath(fpath, harvest_dir)
+
+        if f == "settings.local.json" or f == "settings.json":
+            try:
+                with open(fpath) as fh:
+                    data = json.load(fh)
+                perms = data.get("permissions", {})
+                for p in perms.get("allow", []):
+                    all_permissions["allow"].add(p)
+                for p in perms.get("deny", []):
+                    all_permissions["deny"].add(p)
+                report_lines.append(f"## {relpath}")
+                report_lines.append(f"```json")
+                report_lines.append(json.dumps(data, indent=2)[:500])
+                report_lines.append(f"```")
+                report_lines.append("")
+            except:
+                pass
+
+if all_permissions["allow"]:
+    report_lines.append("## Combined Permissions (all projects)")
+    report_lines.append("### Allow")
+    for p in sorted(all_permissions["allow"]):
+        report_lines.append(f"- `{p}`")
+    report_lines.append("")
+
+if all_permissions["deny"]:
+    report_lines.append("### Deny")
+    for p in sorted(all_permissions["deny"]):
+        report_lines.append(f"- `{p}`")
+    report_lines.append("")
+
+report_path = os.path.join(harvest_dir, "REPORT.md")
+with open(report_path, "w") as f:
+    f.write("\n".join(report_lines))
+
+print(f"Report: {report_path}")
+PYREPORT
+
+  ok "Harvest complete: $harvest_run"
+  info "Review collected configs in: $harvest_run"
+  info "Combined permissions report: $harvest_run/REPORT.md"
+
+  # Sync sessions to Neon Postgres (if .env exists)
+  if [ -f "$BRAIN_HOME/.env" ] && command -v node >/dev/null 2>&1; then
+    node "$BRAIN_HOME/bin/brain-db-sync" sessions >/dev/null 2>&1 &
+  fi
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: unenroll
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_unenroll() {
+  if [ -z "$TARGET" ]; then
+    err "Usage: vantabrain unenroll <host|path> [--yes] [--purge]"
+    return 1
+  fi
+
+  header "vantabrain unenroll: $TARGET"
+
+  # is it an SSH host?
+  local is_remote=false
+  while IFS='|' read -r host hostname user; do
+    if [ "$host" = "$TARGET" ]; then
+      is_remote=true
+      break
+    fi
+  done < <(parse_ssh_hosts)
+
+  if $is_remote; then
+    unenroll_remote "$TARGET"
+  elif [ -d "$TARGET" ]; then
+    unenroll_local "$TARGET"
+  else
+    err "Target '$TARGET' is not a local path or SSH host"
+    return 1
+  fi
+}
+
+unenroll_local() {
+  local proj_dir="$1"
+  local name
+  name="$(basename "$proj_dir")"
+
+  info "Unenrolling local project: $name"
+
+  warn "This will remove from $proj_dir:"
+  echo "  - CLAUDE.md"
+  echo "  - .git/hooks/pre-commit (if brain hook)"
+
+  if ! $YES; then
+    ask "Proceed? [y/N]"
+    read -r reply
+    [[ ! "$reply" =~ ^[Yy]$ ]] && { warn "Aborted"; return; }
+  fi
+
+  [ -f "$proj_dir/CLAUDE.md" ] && rm -f "$proj_dir/CLAUDE.md" && ok "Removed CLAUDE.md"
+  [ -f "$proj_dir/.git/hooks/pre-commit" ] && rm -f "$proj_dir/.git/hooks/pre-commit" && ok "Removed pre-commit hook"
+
+  if $PURGE && [ -d "$proj_dir/.claude" ]; then
+    warn "Purging .claude/ directory..."
+    rm -rf "$proj_dir/.claude"
+    ok "Purged .claude/"
+  fi
+
+  ok "Unenrolled: $name"
+}
+
+unenroll_remote() {
+  local host="$1"
+
+  info "Unenrolling remote host: $host"
+
+  if ! ssh -o ConnectTimeout=$SSH_TIMEOUT -o BatchMode=yes "$host" "echo ok" >/dev/null 2>&1; then
+    err "$host is unreachable"
+    return 1
+  fi
+
+  # discover what's there
+  local remote_info
+  remote_info=$(ssh "$host" bash -s <<'DISCOVER'
+    echo "CLAUDE_DIR=$([ -d ~/.claude ] && du -sh ~/.claude 2>/dev/null | awk '{print $1}' || echo 'none')"
+    echo "CLAUDE_BIN=$(command -v claude 2>/dev/null || echo 'none')"
+    echo "CLAUDE_SHARE=$([ -d ~/.local/share/claude ] && du -sh ~/.local/share/claude 2>/dev/null | awk '{print $1}' || echo 'none')"
+    echo "GIT_TEMPLATES=$([ -d ~/.git-templates ] && echo 'yes' || echo 'no')"
+    echo "PROJECT_CLAUDES=$(find ~ -maxdepth 4 -type d -name .claude -not -path "$HOME/.claude" 2>/dev/null | wc -l | tr -d ' ')"
+DISCOVER
+  )
+
+  local claude_dir_size claude_bin claude_share git_templates project_count
+  claude_dir_size=$(echo "$remote_info" | grep "CLAUDE_DIR=" | cut -d= -f2)
+  claude_bin=$(echo "$remote_info" | grep "CLAUDE_BIN=" | cut -d= -f2)
+  claude_share=$(echo "$remote_info" | grep "CLAUDE_SHARE=" | cut -d= -f2)
+  git_templates=$(echo "$remote_info" | grep "GIT_TEMPLATES=" | cut -d= -f2)
+  project_count=$(echo "$remote_info" | grep "PROJECT_CLAUDES=" | cut -d= -f2)
+
+  echo ""
+  warn "Will remove from $host:"
+  [ "$claude_dir_size" != "none" ] && echo "  - ~/.claude/ ($claude_dir_size)"
+  [ "$claude_bin" != "none" ] && echo "  - Claude binary ($claude_bin)"
+  [ "$claude_share" != "none" ] && echo "  - ~/.local/share/claude/ ($claude_share)"
+  [ "$git_templates" = "yes" ] && echo "  - ~/.git-templates/ (brain hooks)"
+  [ "$project_count" != "0" ] && $PURGE && echo "  - $project_count project-level .claude/ directories (--purge)"
+  echo ""
+
+  if ! $YES; then
+    ask "This is destructive. Type '$host' to confirm: "
+    read -r confirm
+    if [ "$confirm" != "$host" ]; then
+      warn "Aborted — confirmation did not match"
+      return 1
+    fi
+  fi
+
+  info "Removing Claude Code from $host..."
+
+  ssh "$host" bash -s -- "$PURGE" <<'UNENROLL'
+    PURGE="$1"
+    # remove central config
+    rm -rf ~/.claude
+    echo "[ok] Removed ~/.claude/"
+
+    # remove binary
+    for p in ~/.local/bin/claude /usr/local/bin/claude; do
+      [ -f "$p" ] || [ -L "$p" ] && rm -f "$p" && echo "[ok] Removed $p"
+    done
+
+    # remove versioned binaries
+    rm -rf ~/.local/share/claude
+    echo "[ok] Removed ~/.local/share/claude/"
+
+    # remove brain hooks template
+    rm -rf ~/.git-templates
+    git config --global --unset init.templateDir 2>/dev/null || true
+    echo "[ok] Removed git hook templates"
+
+    # remove brain env vars from profile
+    for profile in ~/.zshrc ~/.bashrc ~/.bash_profile; do
+      [ -f "$profile" ] || continue
+      # remove BRAIN_HOME, BRAIN_VAULT, brain-init, brain-sync, brain-hook lines
+      if grep -q "BRAIN_HOME\|BRAIN_VAULT\|brain-sync\|brain-hook\|haKC-ai/vantabrain" "$profile" 2>/dev/null; then
+        sed -i.bak '/BRAIN_HOME\|BRAIN_VAULT\|brain-sync\|brain-hook\|haKC-ai\/vantabrain/d' "$profile"
+        rm -f "${profile}.bak"
+        echo "[ok] Cleaned shell profile: $profile"
+      fi
+    done
+
+    # purge project-level .claude dirs
+    if [ "$PURGE" = "true" ]; then
+      find ~ -maxdepth 4 -type d -name .claude -not -path "$HOME/.claude" 2>/dev/null | while read -r d; do
+        rm -rf "$d"
+        echo "[ok] Purged $d"
+      done
+      # remove project-level CLAUDE.md files
+      find ~ -maxdepth 3 -name CLAUDE.md 2>/dev/null | while read -r f; do
+        rm -f "$f"
+        echo "[ok] Removed $f"
+      done
+    fi
+
+    echo "=== UNENROLL COMPLETE ==="
+UNENROLL
+
+  ok "Unenrolled: $host"
+  info "Run 'vantabrain scan --remote' to refresh inventory"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: status (quick health check)
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_status() {
+  header "vantabrain fleet"
+
+  if [ ! -f "$INVENTORY" ]; then
+    warn "No inventory. Run: vantabrain scan --all"
+    return 1
+  fi
+
+  python3 -c "
+import json
+with open('$INVENTORY') as f:
+    inv = json.load(f)
+
+local_items  = inv.get('local', [])
+remote_items = inv.get('remote', [])
+
+local_enrolled = sum(1 for i in local_items if i.get('has_claude_md'))
+local_stale    = sum(1 for i in local_items if i.get('has_claude_md') and not i.get('claude_md_current'))
+local_needs    = len(local_items) - local_enrolled
+
+remote_reachable = sum(1 for i in remote_items if i.get('reachable'))
+remote_enrolled  = sum(1 for i in remote_items if i.get('reachable') and i.get('has_claude_md') and i.get('has_brain_mcp'))
+remote_claude    = sum(1 for i in remote_items if i.get('reachable') and i.get('claude_bin','none') != 'none')
+
+print(f'Last scan: {inv.get(\"last_scan\",\"never\")}')
+print(f'Machine:   {inv.get(\"machine\",\"unknown\")}')
+print()
+print(f'Local:  {len(local_items)} projects  |  {local_enrolled} enrolled  |  {local_stale} stale  |  {local_needs} unenrolled')
+print(f'Remote: {len(remote_items)} hosts     |  {remote_reachable} reachable  |  {remote_enrolled} enrolled  |  {remote_claude} have claude')
+print()
+
+if local_stale > 0:
+    print('[!]  Stale CLAUDE.md detected -- run: vantabrain enroll all --yes')
+if local_needs > 0:
+    print(f'[!]  {local_needs} project(s) need enrollment -- run: vantabrain enroll all')
+if remote_claude > remote_enrolled:
+    print(f'[!]  {remote_claude - remote_enrolled} remote(s) have Claude but not enrolled -- run: vantabrain enroll all')
+"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND: help
+# ══════════════════════════════════════════════════════════════════════════════
+cmd_help() {
+  echo ""
+  echo -e "${BOLD}vantabrain${N} — Fleet management for Claude Code across local + remote machines"
+  echo ""
+  echo -e "${BOLD}Usage:${N}"
+  echo "  vantabrain scan [--local|--remote|--all]    Discover Claude Code installs"
+  echo "  vantabrain inventory                        Show fleet inventory (from last scan)"
+  echo "  vantabrain fleet                           Quick fleet health check"
+  echo "  vantabrain enroll <host|path|all> [--yes]   Push VantaBrain config to target"
+  echo "  vantabrain harvest [host|path|all]          Collect configs from all installs"
+  echo "  vantabrain unenroll <host|path> [--yes] [--purge]  Remove Claude from target"
+  echo ""
+  echo -e "${BOLD}Flags:${N}"
+  echo "  --yes, -y     Skip interactive prompts"
+  echo "  --purge       Also remove project-level .claude/ dirs (unenroll only)"
+  echo "  --local       Scan only local filesystem"
+  echo "  --remote      Scan only SSH hosts (from ~/.ssh/config)"
+  echo "  --all         Scan both local and remote (default)"
+  echo ""
+  echo -e "${BOLD}Examples:${N}"
+  echo "  vantabrain scan --all              Full fleet discovery"
+  echo "  vantabrain enroll all --yes        Enroll everything automatically"
+  echo "  vantabrain enroll hakc.ai          Enroll a specific remote host"
+  echo "  vantabrain harvest                 Collect all configs for review"
+  echo "  vantabrain unenroll hakc --purge   Remove Claude from remote + cleanup"
+  echo "  vantabrain fleet                  Quick health summary"
+  echo ""
+  echo -e "${BOLD}Fleet data:${N}"
+  echo "  Inventory:  $FLEET_DIR/inventory.json"
+  echo "  Harvested:  $FLEET_DIR/harvested/"
+  echo ""
+}
+
+# ── dispatch ──────────────────────────────────────────────────────────────────
+case "$CMD" in
+  scan)       cmd_scan ;;
+  inventory)  cmd_inventory ;;
+  status)     cmd_status ;;
+  enroll)     cmd_enroll ;;
+  harvest)    cmd_harvest ;;
+  unenroll)   cmd_unenroll ;;
+  help|--help|-h) cmd_help ;;
+  *)
+    err "Unknown command: $CMD"
+    cmd_help
+    exit 1
+    ;;
+esac

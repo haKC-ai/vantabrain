@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# brain-hook-prompt — called by Claude Code on UserPromptSubmit
+# Reads JSON from stdin, notifies the VantaBrain dashboard, exits 0.
+# Fails silently so it never blocks Claude Code.
+
+DASHBOARD_URL="${DASHBOARD_URL:-http://localhost:3300}"
+INPUT=$(cat)
+
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)
+CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+MACHINE=$(hostname -s 2>/dev/null || hostname)
+
+# Fire and forget — feed the dashboard activity stream
+curl -sf -X POST "$DASHBOARD_URL/api/hook/prompt" \
+  -H "Content-Type: application/json" \
+  -d "{\"session_id\":\"$SESSION_ID\",\"cwd\":\"$CWD\",\"machine\":\"$MACHINE\"}" \
+  >/dev/null 2>&1 &
+
+exit 0

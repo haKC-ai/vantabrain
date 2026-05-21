@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# context-monitor — measures Claude Code hook output sizes and alerts on inflation
+# Designed to run via cron or systemd timer (not a long-running daemon)
+# Idempotent — safe to run multiple times
+#
+# Usage: context-monitor
+# Log:   /tmp/context-monitor.log (append, keep last 100 lines)
+# State: /tmp/context-monitor-status.json
+# Alert: /tmp/context-inflation-alert.json (written when any threshold exceeded)
+
+set -euo pipefail
+
+ALERT_FILE="/tmp/context-inflation-alert.json"
+STATUS_FILE="/tmp/context-monitor-status.json"
+LOG_FILE="/tmp/context-monitor.log"
+
+# Thresholds in bytes — tune to your environment
+THRESHOLD_SESSION_HOOK="${VB_THRESHOLD_SESSION_HOOK:-800}"
+THRESHOLD_MM_START="${VB_THRESHOLD_MM_START:-1000}"
+THRESHOLD_MM_PROMPT="${VB_THRESHOLD_MM_PROMPT:-200}"
+THRESHOLD_CLAUDE_MD="${VB_THRESHOLD_CLAUDE_MD:-3500}"
+THRESHOLD_TOTAL="${VB_THRESHOLD_TOTAL:-6000}"
+
+MICROMANAGE_HOME="${MICROMANAGE_HOME:-$HOME/micromanage}"
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+
+VENV_PYTHON="${MICROMANAGE_VENV_PYTHON:-$MICROMANAGE_HOME/.venv/bin/python}"
+MICROMANAGE_SRC="$MICROMANAGE_HOME/src"
+BRAIN_HOOK_SESSION="$BRAIN_HOME/bin/brain-hook-session"
+BRAIN_HOOK_MM="$BRAIN_HOME/bin/brain-hook-micromanage"
+CLAUDE_MD="$HOME/.claude/CLAUDE.md"
+VANTABRAIN_CLAUDE_MD="$BRAIN_HOME/CLAUDE.md"
+JIRA_TICKET="${VB_MONITOR_TICKET:-}"
+MONITOR_IDENTITY="ContextMonitor"
+
+_log() {
+    local ts
+    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    echo "[$ts] $*" >> "$LOG_FILE"
+}
+
+_trim_log() {
+    if [ -f "$LOG_FILE" ] && [ "$(wc -l < "$LOG_FILE")" -gt 100 ]; then
+        local tmp
+        tmp=$(mktemp)
+        tail -100 "$LOG_FILE" > "$tmp"
+        mv "$tmp" "$LOG_FILE"
+    fi
+}
+
+_measure_session_hook() {
+    echo '{"session_id":"monitor","hook_event_name":"SessionStart","cwd":"$HOME"}' \
+        | "$BRAIN_HOOK_SESSION" 2>/dev/null \
+        | wc -c
+}
+
+_measure_mm_start() {
+    echo '{"session_id":"monitor","hook_event_name":"SessionStart","cwd":"$HOME"}' \
+        | "$BRAIN_HOOK_MM" 2>/dev/null \
+        | wc -c
+}
+
+_measure_mm_prompt() {
+    echo '{"session_id":"monitor","hook_event_name":"UserPromptSubmit","cwd":"$HOME","prompt":"test"}' \
+        | "$BRAIN_HOOK_MM" 2>/dev/null \
+        | wc -c
+}
+
+_measure_claude_md() {
+    if [ -f "$CLAUDE_MD" ]; then
+        wc -c < "$CLAUDE_MD"
+    else
+        echo 0
+    fi
+}
+
+_measure_vantabrain_claude_md() {
+    if [ -f "$VANTABRAIN_CLAUDE_MD" ]; then
+        wc -c < "$VANTABRAIN_CLAUDE_MD"
+    else
+        echo 0
+    fi
+}
+
+# Write status/alert JSON files using a single Python call to handle escaping cleanly
+_write_json_files() {
+    local ts="$1"
+    local size_session_hook="$2"
+    local size_mm_start="$3"
+    local size_mm_prompt="$4"
+    local size_claude_md="$5"
+    local size_vb_claude_md="$6"
+    local total_claude_md="$7"
+    local total="$8"
+    local alert_active="$9"
+    shift 9
+    local violations=("$@")
+
+    "$VENV_PYTHON" - \
+        "$ts" \
+        "$size_session_hook" \
+        "$size_mm_start" \
+        "$size_mm_prompt" \
+        "$size_claude_md" \
+        "$size_vb_claude_md" \
+        "$total_claude_md" \
+        "$total" \
+        "$alert_active" \
+        "$STATUS_FILE" \
+        "$ALERT_FILE" \
+        "$THRESHOLD_SESSION_HOOK" \
+        "$THRESHOLD_MM_START" \
+        "$THRESHOLD_MM_PROMPT" \
+        "$THRESHOLD_CLAUDE_MD" \
+        "$THRESHOLD_TOTAL" \
+        "$JIRA_TICKET" \
+        "${violations[@]+"${violations[@]}"}" \
+        <<'PYEOF'
+import json
+import sys
+
+(
+    ts, size_session_hook, size_mm_start, size_mm_prompt,
+    size_claude_md, size_vb_claude_md, total_claude_md,
+    total, alert_active, status_file, alert_file,
+    thr_session, thr_mm_start, thr_mm_prompt, thr_claude_md, thr_total,
+    ticket
+) = sys.argv[1:18]
+violations = sys.argv[18:]
+
+def intval(s):
+    try:
+        return int(s)
+    except (ValueError, TypeError):
+        return 0
+
+status = {
+    "timestamp": ts,
+    "sizes": {
+        "session_hook": intval(size_session_hook),
+        "mm_start": intval(size_mm_start),
+        "mm_prompt": intval(size_mm_prompt),
+        "claude_md": intval(size_claude_md),
+        "vb_claude_md": intval(size_vb_claude_md),
+        "total_claude_md": intval(total_claude_md),
+        "total": intval(total),
+    },
+    "thresholds": {
+        "session_hook": intval(thr_session),
+        "mm_start": intval(thr_mm_start),
+        "mm_prompt": intval(thr_mm_prompt),
+        "claude_md": intval(thr_claude_md),
+        "total": intval(thr_total),
+    },
+    "violations": list(violations),
+    "alert_active": alert_active == "true",
+}
+
+with open(status_file, "w") as f:
+    json.dump(status, f, indent=2)
+
+if alert_active == "true":
+    total_int = intval(total)
+    thr_total_int = intval(thr_total)
+    alert = {
+        "timestamp": ts,
+        "ticket": ticket,
+        "sizes": status["sizes"],
+        "thresholds": status["thresholds"],
+        "violations": list(violations),
+        "message": f"Context inflation detected: total injection is {total_int}B (threshold {thr_total_int}B). See {ticket}.",
+    }
+    with open(alert_file, "w") as f:
+        json.dump(alert, f, indent=2)
+PYEOF
+}
+
+# Post a BLOCKED comment to Jira using the micromanage Python library directly
+_post_jira_blocked() {
+    local blocker="$1"
+    local details="$2"
+
+    "$VENV_PYTHON" - "$JIRA_TICKET" "$MONITOR_IDENTITY" "$blocker" "$details" "$MICROMANAGE_SRC" <<'PYEOF'
+import sys
+import os
+
+ticket_key = sys.argv[1]
+identity = sys.argv[2]
+blocker = sys.argv[3]
+details = sys.argv[4]
+micromanage_src = sys.argv[5]
+
+sys.path.insert(0, micromanage_src)
+
+try:
+    from micromanage.config import load_config
+    from micromanage.jira_client import JiraClient
+    from micromanage.comment_parser import format_comment
+
+    config = load_config()
+    jira = JiraClient(config.jira)
+
+    body = {
+        "blocker": blocker,
+        "need": "human",
+        "pinged": [],
+        "details": details,
+    }
+    comment_text = format_comment(identity, "BLOCKED", body)
+    jira.add_comment(ticket_key, comment_text)
+    print(f"BLOCKED comment posted to {ticket_key}", flush=True)
+    jira.close()
+except Exception as e:
+    print(f"ERROR posting Jira comment: {e}", file=sys.stderr, flush=True)
+    sys.exit(1)
+PYEOF
+}
+
+main() {
+    _log "context-monitor started"
+    _trim_log
+
+    # Measure all sizes (fail silently to 0)
+    local size_session_hook size_mm_start size_mm_prompt size_claude_md size_vb_claude_md
+    size_session_hook=$(_measure_session_hook 2>/dev/null || echo 0)
+    size_mm_start=$(_measure_mm_start 2>/dev/null || echo 0)
+    size_mm_prompt=$(_measure_mm_prompt 2>/dev/null || echo 0)
+    size_claude_md=$(_measure_claude_md 2>/dev/null || echo 0)
+    size_vb_claude_md=$(_measure_vantabrain_claude_md 2>/dev/null || echo 0)
+
+    # Trim any leading whitespace from wc -c output
+    size_session_hook="${size_session_hook// /}"
+    size_mm_start="${size_mm_start// /}"
+    size_mm_prompt="${size_mm_prompt// /}"
+    size_claude_md="${size_claude_md// /}"
+    size_vb_claude_md="${size_vb_claude_md// /}"
+
+    local total_claude_md=$(( size_claude_md + size_vb_claude_md ))
+    local total=$(( size_session_hook + size_mm_start + size_mm_prompt + total_claude_md ))
+
+    local ts
+    ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+    _log "measurements: session-hook=${size_session_hook}B mm-start=${size_mm_start}B mm-prompt=${size_mm_prompt}B claude.md=${size_claude_md}B vb-claude.md=${size_vb_claude_md}B total=${total}B"
+
+    # Build violations list
+    local -a violations=()
+
+    if [ "$size_session_hook" -gt "$THRESHOLD_SESSION_HOOK" ]; then
+        violations+=("session-hook: ${size_session_hook}B > threshold ${THRESHOLD_SESSION_HOOK}B (+$(( size_session_hook - THRESHOLD_SESSION_HOOK ))B)")
+    fi
+    if [ "$size_mm_start" -gt "$THRESHOLD_MM_START" ]; then
+        violations+=("mm-start: ${size_mm_start}B > threshold ${THRESHOLD_MM_START}B (+$(( size_mm_start - THRESHOLD_MM_START ))B)")
+    fi
+    if [ "$size_mm_prompt" -gt "$THRESHOLD_MM_PROMPT" ]; then
+        violations+=("mm-prompt: ${size_mm_prompt}B > threshold ${THRESHOLD_MM_PROMPT}B (+$(( size_mm_prompt - THRESHOLD_MM_PROMPT ))B)")
+    fi
+    if [ "$total_claude_md" -gt "$THRESHOLD_CLAUDE_MD" ]; then
+        violations+=("claude.md combined: ${total_claude_md}B > threshold ${THRESHOLD_CLAUDE_MD}B (+$(( total_claude_md - THRESHOLD_CLAUDE_MD ))B)")
+    fi
+    if [ "$total" -gt "$THRESHOLD_TOTAL" ]; then
+        violations+=("total: ${total}B > threshold ${THRESHOLD_TOTAL}B (+$(( total - THRESHOLD_TOTAL ))B)")
+    fi
+
+    local alert_active="false"
+    if [ ${#violations[@]} -gt 0 ]; then
+        alert_active="true"
+    fi
+
+    # Write status file (always) and alert file (only when violations exist)
+    if ! _write_json_files \
+        "$ts" \
+        "$size_session_hook" \
+        "$size_mm_start" \
+        "$size_mm_prompt" \
+        "$size_claude_md" \
+        "$size_vb_claude_md" \
+        "$total_claude_md" \
+        "$total" \
+        "$alert_active" \
+        "${violations[@]+"${violations[@]}"}"; then
+        _log "WARNING: failed to write JSON files"
+    fi
+
+    _log "status written to $STATUS_FILE"
+
+    if [ ${#violations[@]} -eq 0 ]; then
+        _log "all thresholds OK (total=${total}B)"
+        # Remove stale alert file if all clear
+        if [ -f "$ALERT_FILE" ]; then
+            rm -f "$ALERT_FILE"
+            _log "cleared stale alert file"
+        fi
+        return 0
+    fi
+
+    # Thresholds exceeded — log violations
+    _log "ALERT: ${#violations[@]} threshold(s) exceeded"
+    for v in "${violations[@]}"; do
+        _log "  VIOLATION: $v"
+    done
+    _log "alert written to $ALERT_FILE"
+
+    # Build Jira comment content
+    local violations_summary
+    violations_summary=$(printf '%s; ' "${violations[@]}")
+    violations_summary="${violations_summary%; }"
+
+    local blocker_msg="Context inflation detected: ${violations_summary}"
+    local details_msg="Measured at $ts. session-hook=${size_session_hook}B mm-start=${size_mm_start}B mm-prompt=${size_mm_prompt}B claude.md=${size_claude_md}B vb-claude.md=${size_vb_claude_md}B total=${total}B"
+
+    _log "posting BLOCKED comment to $JIRA_TICKET"
+    if _post_jira_blocked "$blocker_msg" "$details_msg" >> "$LOG_FILE" 2>&1; then
+        _log "BLOCKED comment posted to $JIRA_TICKET"
+    else
+        _log "WARNING: failed to post BLOCKED comment to $JIRA_TICKET (check Jira credentials)"
+    fi
+}
+
+main "$@"

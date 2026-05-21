@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// brain-db-sync — Push local inventory + sessions to Neon Postgres
+// Reads directly from ~/.claude/projects/*/*.jsonl (Claude Code's native format)
+// Works on any machine — no web server needed
+
+import { initSchema, upsertProject, upsertSession, upsertSessionStats, sql } from '../web/db.js';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+
+const BRAIN_HOME = process.env.BRAIN_HOME || path.join(os.homedir(), 'VantaBrain');
+const FLEET_DIR = path.join(BRAIN_HOME, 'fleet');
+const machine = os.hostname().replace('.local', '');
+const invFile = path.join(FLEET_DIR, `inventory-${machine}.json`);
+
+async function syncInventory() {
+  if (!fs.existsSync(invFile)) {
+    console.error(`[db-sync] No inventory file: ${invFile}`);
+    return 0;
+  }
+  const inv = JSON.parse(fs.readFileSync(invFile, 'utf-8'));
+  const projects = inv.local || [];
+  let count = 0;
+  for (const p of projects) {
+    try {
+      await upsertProject({ ...p, machine });
+      count++;
+    } catch (e) {
+      console.error(`[db-sync] Failed to upsert project ${p.name}: ${e.message}`);
+    }
+  }
+  return count;
+}
+
+function extractSessionFromJsonl(jsonlPath) {
+  try {
+    const content = fs.readFileSync(jsonlPath, 'utf-8');
+    const lines = content.split('\n').filter(l => l.trim());
+    if (lines.length === 0) return null;
+
+    let messages = 0, model = null, firstTs = null, lastTs = null;
+    let firstUserText = null, prompt = null, synthetic = false;
+    for (const line of lines) {
+      let d;
+      try { d = JSON.parse(line); } catch { continue; }
+      const ts = d.timestamp;
+      if (ts) {
+        if (!firstTs || ts < firstTs) firstTs = ts;
+        if (!lastTs || ts > lastTs) lastTs = ts;
+      }
+      if (d.type === 'assistant') {
+        messages++;
+        if (d.message?.model) model = d.message.model;
+      }
+      if (d.type === 'user' && firstUserText === null) {
+        const msg = d.message || {};
+        let text = '';
+        if (typeof msg.content === 'string') text = msg.content;
+        else if (Array.isArray(msg.content)) {
+          const t = msg.content.find(c => c && c.type === 'text');
+          if (t) text = t.text || '';
+        }
+        if (text) {
+          firstUserText = text;
+          if (text.startsWith('Context: This summary will be shown')
+              || text.includes('summary will be shown in a list to help users')
+              || text.startsWith('Please write a concise summary')
+              || text.startsWith('Caveat: The messages below')) {
+            synthetic = true;
+          } else if (!text.startsWith('<') && !text.startsWith('{') && text.length > 5) {
+            prompt = text.slice(0, 200);
+          }
+        }
+      }
+    }
+
+    if (synthetic) return null; // skip Claude Code's internal sub-sessions
+    return { messages, model, started: firstTs, ended: lastTs, prompt };
+  } catch { return null; }
+}
+
+// Decode Claude Code's mangled project dir name back into a real filesystem path.
+// Naive `replace(/-/g, '/')` breaks names with hyphens (b-rain → b/rain). Walk
+// segment-by-segment, joining hyphenated runs that exist on disk.
+function decodeDirName(dirName) {
+  if (!dirName.startsWith('-')) return dirName;
+  const segments = dirName.slice(1).split('-');
+  const parts = [];
+  let current = '';
+  for (let i = 0; i < segments.length; i++) {
+    const tryJoin = current ? current + '-' + segments[i] : segments[i];
+    if (current && fs.existsSync('/' + parts.concat([tryJoin]).join('/'))) {
+      current = tryJoin;
+    } else if (current && fs.existsSync('/' + parts.concat([current]).join('/'))) {
+      parts.push(current);
+      current = segments[i];
+    } else if (current) {
+      current = tryJoin;
+    } else {
+      current = segments[i];
+    }
+  }
+  if (current) parts.push(current);
+  return '/' + parts.join('/');
+}
+
+async function syncSessions() {
+  const claudeProjects = path.join(os.homedir(), '.claude', 'projects');
+  if (!fs.existsSync(claudeProjects)) return 0;
+
+  let count = 0;
+  const dirs = fs.readdirSync(claudeProjects);
+
+  for (const dirName of dirs) {
+    const projDir = path.join(claudeProjects, dirName);
+    try { if (!fs.statSync(projDir).isDirectory()) continue; } catch { continue; }
+
+    // Decode mangled path (smart hyphen-aware)
+    const decodedPath = decodeDirName(dirName);
+    const projectName = path.basename(decodedPath);
+
+    // Method 1: sessions-index.json (if available)
+    const indexPath = path.join(projDir, 'sessions-index.json');
+    if (fs.existsSync(indexPath)) {
+      let data;
+      try { data = JSON.parse(fs.readFileSync(indexPath, 'utf-8')); } catch { continue; }
+      const originalPath = data.originalPath || decodedPath;
+      const pName = path.basename(originalPath);
+
+      for (const entry of (data.entries || [])) {
+        let fileSize = 0;
+        const jsonlPath = path.join(projDir, `${entry.sessionId}.jsonl`);
+        try { fileSize = fs.statSync(jsonlPath).size; } catch {}
+        const extracted = fs.existsSync(jsonlPath) ? extractSessionFromJsonl(jsonlPath) : null;
+
+        // extractSessionFromJsonl returns null for synthetic auto-summary sessions
+        if (fs.existsSync(jsonlPath) && extracted === null) continue;
+
+        try {
+          await upsertSession({
+            id: entry.sessionId,
+            project: pName,
+            project_path: originalPath,
+            machine,
+            started: entry.created || extracted?.started,
+            ended: entry.modified || extracted?.ended,
+            status: 'completed',
+            source: 'claude',
+            messages: extracted?.messages || 0,
+            model: extracted?.model,
+            prompt: (entry.firstPrompt && !entry.firstPrompt.includes('summary will be shown'))
+              ? entry.firstPrompt.slice(0, 500)
+              : extracted?.prompt,
+            file_size: fileSize,
+          });
+          count++;
+        } catch {}
+      }
+      continue; // done with this project dir
+    }
+
+    // Method 2: scan for .jsonl files directly (no index)
+    let files;
+    try { files = fs.readdirSync(projDir); } catch { continue; }
+    const jsonlFiles = files.filter(f => f.endsWith('.jsonl') && !f.includes('/'));
+
+    for (const jsonlFile of jsonlFiles) {
+      const sessionId = jsonlFile.replace('.jsonl', '');
+      // Skip if it's not a UUID-like filename
+      if (sessionId.length < 20) continue;
+      // Skip Claude Code internal sub-session artifacts
+      if (jsonlFile.startsWith('agent-') || jsonlFile.startsWith('summary-')) continue;
+
+      const jsonlPath = path.join(projDir, jsonlFile);
+      let fileSize = 0;
+      try { fileSize = fs.statSync(jsonlPath).size; } catch {}
+
+      const extracted = extractSessionFromJsonl(jsonlPath);
+      if (!extracted) continue; // null = synthetic or unreadable
+
+      try {
+        await upsertSession({
+          id: sessionId,
+          project: projectName,
+          project_path: decodedPath,
+          machine,
+          started: extracted.started,
+          ended: extracted.ended,
+          status: 'completed',
+          source: 'claude',
+          messages: extracted.messages,
+          model: extracted.model,
+          prompt: extracted.prompt,
+          file_size: fileSize,
+        });
+        count++;
+      } catch {}
+    }
+  }
+  return count;
+}
+
+async function main() {
+  const cmd = process.argv[2] || 'all';
+  try {
+    await initSchema();
+  } catch (e) {
+    console.error(`[db-sync] Cannot connect to Neon: ${e.message}`);
+    process.exit(1);
+  }
+
+  if (cmd === 'inventory' || cmd === 'all') {
+    const n = await syncInventory();
+    console.log(`[db-sync] ✓ ${n} projects synced to Neon [${machine}]`);
+  }
+  if (cmd === 'sessions' || cmd === 'all') {
+    const n = await syncSessions();
+    console.log(`[db-sync] ✓ ${n} sessions synced to Neon [${machine}]`);
+  }
+
+  await sql.end();
+}
+
+main().catch(e => { console.error(e); process.exit(1); });

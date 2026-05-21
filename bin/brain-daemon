@@ -1,0 +1,669 @@
+#!/usr/bin/env bash
+# brain-daemon — parallel-session daemon for multi-worker git coordination
+#
+# A single git tree + multiple Claude sessions editing in parallel + one
+# authoritative committer. Workers write code; the daemon handles logistics
+# (commit, push, deploy, smoke). Sessions never touch git themselves.
+#
+# Usage:
+#   brain-daemon start <project-dir> [--runtime <path>] [--log <path>]
+#   brain-daemon stop
+#   brain-daemon status
+#   brain-daemon tail
+#
+# The daemon watches an append-only channel log. Workers append lines with
+# 5 verbs: CLAIM, SEAL, RELEASE, NOTE, ASK. The daemon commits on SEAL,
+# handles collisions, enforces guardrails.
+#
+# See: brain-checkin (worker onboarding)
+
+set -euo pipefail
+
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+
+# ── state files ────────────────────────────────────────────────────────────────
+
+DAEMON_STATE_DIR="${BRAIN_HOME}/.daemon"
+DAEMON_PID_FILE="${DAEMON_STATE_DIR}/daemon.pid"
+DAEMON_STATE_FILE="${DAEMON_STATE_DIR}/state.json"
+DAEMON_LAST_TIP="${DAEMON_STATE_DIR}/last-tip"
+
+# ── colors ─────────────────────────────────────────────────────────────────────
+
+info()  { echo -e "\033[0;34m[daemon]\033[0m $*" >&2; }
+ok()    { echo -e "\033[0;32m[daemon]\033[0m $*" >&2; }
+warn()  { echo -e "\033[0;33m[daemon]\033[0m $*" >&2; }
+err()   { echo -e "\033[0;31m[daemon]\033[0m $*" >&2; }
+
+# ── helpers ────────────────────────────────────────────────────────────────────
+
+epoch() { date +%s; }
+
+write_state() {
+  local project_dir="$1"
+  local runtime_dir="$2"
+  local channel_log="$3"
+  local running="${4:-true}"
+
+  mkdir -p "$DAEMON_STATE_DIR"
+  python3 -c "
+import json, os
+state = {
+    'running': $( [ "$running" = "true" ] && echo "True" || echo "False" ),
+    'pid': os.getpid() if $( [ "$running" = "true" ] && echo "True" || echo "False" ) else None,
+    'project_dir': '$project_dir',
+    'runtime_dir': '$runtime_dir',
+    'channel_log': '$channel_log',
+    'started': $(epoch),
+    'commits': 0,
+    'last_commit': None,
+    'claims': {}
+}
+with open('$DAEMON_STATE_FILE', 'w') as f:
+    json.dump(state, f, indent=2)
+"
+}
+
+read_state() {
+  if [ -f "$DAEMON_STATE_FILE" ]; then
+    cat "$DAEMON_STATE_FILE"
+  else
+    echo '{}'
+  fi
+}
+
+update_state_field() {
+  local field="$1"
+  local value="$2"
+  if [ -f "$DAEMON_STATE_FILE" ]; then
+    python3 -c "
+import json
+with open('$DAEMON_STATE_FILE', 'r') as f:
+    state = json.load(f)
+state['$field'] = $value
+with open('$DAEMON_STATE_FILE', 'w') as f:
+    json.dump(state, f, indent=2)
+"
+  fi
+}
+
+channel_append() {
+  local log="$1"
+  local worker="daemon"
+  local verb="$2"
+  local payload="$3"
+  echo "$(epoch)  ${worker}  ${verb}  ${payload}" >> "$log"
+}
+
+# ── guardrails ─────────────────────────────────────────────────────────────────
+
+check_secrets() {
+  local project_dir="$1"
+  local bad_files
+  bad_files=$(cd "$project_dir" && git diff --cached --name-only 2>/dev/null | \
+    grep -iE '\.(env|pem|key)$|credentials\.json|id_rsa|\.secret' || true)
+  if [ -n "$bad_files" ]; then
+    err "SECRET FILTER: refusing to commit files that may contain secrets:"
+    echo "$bad_files" >&2
+    cd "$project_dir" && git reset HEAD -- $bad_files 2>/dev/null
+    return 1
+  fi
+  return 0
+}
+
+check_author() {
+  local project_dir="$1"
+  local author
+  author=$(cd "$project_dir" && git config user.name 2>/dev/null || echo "")
+  if echo "$author" | grep -iqE 'claude|anthropic|ai.agent|copilot'; then
+    err "AUTHOR FILTER: git user.name contains AI attribution: $author"
+    return 1
+  fi
+  return 0
+}
+
+check_workflows() {
+  local project_dir="$1"
+  local wf_changes
+  wf_changes=$(cd "$project_dir" && git diff --cached --name-only 2>/dev/null | \
+    grep -E '^\.github/workflows/' || true)
+  if [ -n "$wf_changes" ]; then
+    warn "CI/WORKFLOWS: staged changes to .github/workflows/ — skipping without explicit consent"
+    cd "$project_dir" && git reset HEAD -- .github/workflows/ 2>/dev/null
+    return 1
+  fi
+  return 0
+}
+
+# ── commit logic ───────────────────────────────────────────────────────────────
+
+do_commit() {
+  local project_dir="$1"
+  local slice="$2"
+  local sealed_paths="$3"
+  local channel_log="$4"
+
+  cd "$project_dir"
+
+  # Check working tree
+  local dirty
+  dirty=$(git status --porcelain 2>/dev/null || echo "")
+  if [ -z "$dirty" ]; then
+    warn "SEAL($slice): working tree clean — nothing to commit"
+    channel_append "$channel_log" "NOTE" "SEAL($slice) skipped: clean tree"
+    return 0
+  fi
+
+  # Stage sealed paths (or all dirty if no specific paths)
+  if [ -n "$sealed_paths" ] && [ "$sealed_paths" != "-" ]; then
+    local IFS=','
+    for p in $sealed_paths; do
+      p=$(echo "$p" | xargs)  # trim whitespace
+      if [ -f "$p" ] || [ -d "$p" ]; then
+        git add "$p"
+      fi
+    done
+  else
+    git add -A
+  fi
+
+  # Run guardrails
+  if ! check_author "$project_dir"; then
+    channel_append "$channel_log" "NOTE" "SEAL($slice) blocked: AI author detected"
+    return 1
+  fi
+  if ! check_secrets "$project_dir"; then
+    channel_append "$channel_log" "NOTE" "SEAL($slice) blocked: secrets detected"
+    return 1
+  fi
+  check_workflows "$project_dir" || true  # warn but don't block
+
+  # Build conventional commit message from slice name
+  local msg_type="feat"
+  case "$slice" in
+    fix*|bug*|patch*) msg_type="fix" ;;
+    refactor*|clean*) msg_type="refactor" ;;
+    test*) msg_type="test" ;;
+    doc*) msg_type="docs" ;;
+    chore*|deps*) msg_type="chore" ;;
+  esac
+  local commit_msg="${msg_type}(${slice}): sealed by daemon"
+
+  # Commit
+  local result
+  result=$(git commit -m "$commit_msg" 2>&1) || {
+    err "commit failed: $result"
+    channel_append "$channel_log" "NOTE" "SEAL($slice) commit failed: $result"
+    return 1
+  }
+
+  local short_sha
+  short_sha=$(git rev-parse --short HEAD 2>/dev/null)
+
+  # Push
+  local push_result
+  push_result=$(git push 2>&1) || {
+    warn "push failed: $push_result"
+    channel_append "$channel_log" "NOTE" "SEAL($slice) committed ($short_sha) but push failed"
+  }
+
+  # Update last-tip
+  git rev-parse HEAD > "$DAEMON_LAST_TIP" 2>/dev/null
+
+  # Update state
+  update_state_field "commits" "$(python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: s=json.load(f)
+print(s.get('commits',0)+1)
+")"
+  update_state_field "last_commit" "'$short_sha'"
+
+  ok "SEAL($slice): committed $short_sha and pushed"
+  channel_append "$channel_log" "NOTE" "committed $short_sha for slice '$slice'"
+  return 0
+}
+
+# ── deploy logic ───────────────────────────────────────────────────────────────
+
+do_deploy() {
+  local project_dir="$1"
+  local runtime_dir="$2"
+  local sealed_paths="$3"
+  local channel_log="$4"
+
+  # Skip deploy if no runtime dir configured
+  if [ -z "$runtime_dir" ] || [ "$runtime_dir" = "-" ]; then
+    return 0
+  fi
+
+  if [ ! -d "$runtime_dir" ]; then
+    warn "runtime dir $runtime_dir does not exist — skipping deploy"
+    return 0
+  fi
+
+  info "deploying to $runtime_dir..."
+
+  # Rsync canonical → runtime
+  rsync -a --delete --exclude='.git' --exclude='node_modules' \
+    "$project_dir/" "$runtime_dir/" 2>/dev/null || {
+    warn "rsync failed"
+    channel_append "$channel_log" "NOTE" "deploy rsync failed"
+    return 1
+  }
+
+  # Detect what needs rebuilding
+  local needs_frontend=false
+  local needs_backend=false
+  local needs_migration=false
+
+  if echo "$sealed_paths" | grep -qE '\.(tsx?|jsx?|css|scss|vue|svelte)'; then
+    needs_frontend=true
+  fi
+  if echo "$sealed_paths" | grep -qE '\.(py|rb|go|rs|java)'; then
+    needs_backend=true
+  fi
+  if echo "$sealed_paths" | grep -qiE 'migration|\.sql'; then
+    needs_migration=true
+  fi
+
+  # Apply migrations first
+  if $needs_migration; then
+    info "applying SQL migrations..."
+    local sql_dir="$runtime_dir/sql/migrations"
+    if [ -d "$sql_dir" ]; then
+      for f in "$sql_dir"/*.sql; do
+        [ -f "$f" ] || continue
+        info "  applying $(basename "$f")"
+        # Only run if psql is available
+        if command -v psql >/dev/null 2>&1; then
+          psql -f "$f" 2>/dev/null || warn "migration $(basename "$f") failed"
+        fi
+      done
+    fi
+    channel_append "$channel_log" "NOTE" "migrations applied"
+  fi
+
+  # Rebuild frontend
+  if $needs_frontend; then
+    if [ -f "$runtime_dir/package.json" ]; then
+      info "rebuilding frontend..."
+      (cd "$runtime_dir" && npm run build 2>/dev/null) || {
+        warn "frontend build failed"
+        channel_append "$channel_log" "NOTE" "frontend build failed — check manually"
+      }
+    fi
+  fi
+
+  # Restart backend
+  if $needs_backend; then
+    info "restarting backend..."
+    # Try systemd first, then pm2, then signal
+    local svc_name
+    svc_name=$(basename "$runtime_dir")
+    if systemctl is-active "$svc_name" >/dev/null 2>&1; then
+      sudo systemctl restart "$svc_name" 2>/dev/null || warn "systemctl restart failed"
+    elif command -v pm2 >/dev/null 2>&1; then
+      pm2 restart "$svc_name" 2>/dev/null || warn "pm2 restart failed"
+    fi
+    channel_append "$channel_log" "NOTE" "backend restarted"
+  fi
+
+  # Post-deploy verification: check if frontend assets exist
+  if $needs_frontend && [ -d "$runtime_dir/dist" ]; then
+    if [ -f "$runtime_dir/dist/index.html" ]; then
+      local missing_assets
+      missing_assets=$(grep -oE 'src="[^"]*\.js"' "$runtime_dir/dist/index.html" 2>/dev/null | \
+        sed 's/src="//;s/"//' | while read -r asset; do
+          local asset_path="$runtime_dir/dist/$asset"
+          [ ! -f "$asset_path" ] && echo "$asset"
+        done || true)
+      if [ -n "$missing_assets" ]; then
+        warn "POST-DEPLOY: missing frontend assets: $missing_assets"
+        channel_append "$channel_log" "NOTE" "post-deploy: missing assets detected"
+      fi
+    fi
+  fi
+
+  ok "deploy complete"
+}
+
+# ── process a single channel line ──────────────────────────────────────────────
+
+process_line() {
+  local line="$1"
+  local project_dir="$2"
+  local runtime_dir="$3"
+  local channel_log="$4"
+
+  # Parse: <epoch>  <worker-id>  <VERB>  <payload>
+  local ts worker verb payload
+  ts=$(echo "$line" | awk '{print $1}')
+  worker=$(echo "$line" | awk '{print $2}')
+  verb=$(echo "$line" | awk '{print $3}')
+  payload=$(echo "$line" | awk '{$1=$2=$3=""; print}' | sed 's/^  *//')
+
+  # Skip daemon's own lines
+  [ "$worker" = "daemon" ] && return 0
+
+  case "$verb" in
+    CLAIM)
+      local slice paths
+      slice=$(echo "$payload" | awk '{print $1}')
+      paths=$(echo "$payload" | awk '{$1=""; print}' | sed 's/^  *//')
+      info "CLAIM from $worker: slice=$slice paths=$paths"
+
+      # Check for overlap with existing claims
+      if [ -f "$DAEMON_STATE_FILE" ]; then
+        local overlap
+        overlap=$(python3 -c "
+import json, sys
+with open('$DAEMON_STATE_FILE') as f: state = json.load(f)
+claims = state.get('claims', {})
+new_paths = set('$paths'.split(','))
+for w, c in claims.items():
+    if w == '$worker': continue
+    existing = set(c.get('paths', '').split(','))
+    overlap = new_paths & existing
+    if overlap:
+        print(f'overlap with {w}: {overlap}')
+        sys.exit(0)
+" 2>/dev/null || true)
+        if [ -n "$overlap" ]; then
+          warn "CLAIM($slice): $overlap"
+          channel_append "$channel_log" "NOTE" "CLAIM overlap: $overlap"
+        fi
+      fi
+
+      # Track the claim
+      python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: state = json.load(f)
+claims = state.get('claims', {})
+claims['$worker'] = {'slice': '$slice', 'paths': '$paths', 'ts': $ts}
+state['claims'] = claims
+with open('$DAEMON_STATE_FILE', 'w') as f: json.dump(state, f, indent=2)
+"
+      channel_append "$channel_log" "NOTE" "CLAIM($slice) held for $worker"
+      ;;
+
+    SEAL)
+      local slice paths
+      slice=$(echo "$payload" | awk '{print $1}')
+      paths=$(echo "$payload" | awk '{$1=""; print}' | sed 's/^  *//')
+      info "SEAL from $worker: slice=$slice"
+
+      # Runtime-only SEAL (no paths = just a marker)
+      if [ -z "$paths" ] || [ "$paths" = "-" ]; then
+        info "SEAL($slice): runtime-only marker from $worker"
+        channel_append "$channel_log" "NOTE" "runtime SEAL($slice) recorded from $worker"
+      else
+        do_commit "$project_dir" "$slice" "$paths" "$channel_log"
+        do_deploy "$project_dir" "$runtime_dir" "$paths" "$channel_log"
+      fi
+
+      # Clear the claim
+      python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: state = json.load(f)
+claims = state.get('claims', {})
+claims.pop('$worker', None)
+state['claims'] = claims
+with open('$DAEMON_STATE_FILE', 'w') as f: json.dump(state, f, indent=2)
+" 2>/dev/null || true
+      ;;
+
+    RELEASE)
+      local slice
+      slice=$(echo "$payload" | awk '{print $1}')
+      info "RELEASE from $worker: slice=$slice"
+
+      python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: state = json.load(f)
+claims = state.get('claims', {})
+claims.pop('$worker', None)
+state['claims'] = claims
+with open('$DAEMON_STATE_FILE', 'w') as f: json.dump(state, f, indent=2)
+" 2>/dev/null || true
+      channel_append "$channel_log" "NOTE" "RELEASE($slice) cleared for $worker"
+      ;;
+
+    NOTE)
+      info "NOTE from $worker: $payload"
+      ;;
+
+    ASK)
+      warn "ASK from $worker: $payload"
+      channel_append "$channel_log" "NOTE" "ASK from $worker queued — needs human decision: $payload"
+      ;;
+
+    *)
+      warn "unknown verb '$verb' from $worker"
+      ;;
+  esac
+}
+
+# ── daemon main loop ───────────────────────────────────────────────────────────
+
+daemon_loop() {
+  local project_dir="$1"
+  local runtime_dir="$2"
+  local channel_log="$3"
+
+  ok "daemon started — watching $channel_log"
+  ok "project: $project_dir"
+  [ -n "$runtime_dir" ] && [ "$runtime_dir" != "-" ] && ok "runtime: $runtime_dir"
+
+  # Record baseline SHA
+  (cd "$project_dir" && git rev-parse HEAD > "$DAEMON_LAST_TIP" 2>/dev/null) || true
+
+  # Write initial header to channel
+  {
+    echo "# Parallel-session daemon channel"
+    echo "# Protocol: <epoch>  <worker-id>  <VERB>  <payload>"
+    echo "# Verbs: CLAIM <slice> <paths> | SEAL <slice> <paths> | RELEASE <slice> | NOTE <text> | ASK <question>"
+    echo "# Daemon started at $(epoch) — project: $project_dir"
+    echo ""
+  } >> "$channel_log"
+
+  # Tail the channel — process new lines as they arrive
+  local last_line_count
+  last_line_count=$(wc -l < "$channel_log" 2>/dev/null || echo 0)
+
+  while true; do
+    # Watch for changes (inotifywait if available, otherwise poll)
+    if command -v inotifywait >/dev/null 2>&1; then
+      inotifywait -q -e modify "$channel_log" >/dev/null 2>&1 || sleep 1
+    else
+      sleep 1
+    fi
+
+    local current_count
+    current_count=$(wc -l < "$channel_log" 2>/dev/null || echo 0)
+
+    if [ "$current_count" -gt "$last_line_count" ]; then
+      local new_start=$((last_line_count + 1))
+      tail -n +"$new_start" "$channel_log" | head -n "$((current_count - last_line_count))" | \
+        while IFS= read -r line; do
+          # Skip empty lines and comments
+          [ -z "$line" ] && continue
+          [[ "$line" =~ ^# ]] && continue
+          process_line "$line" "$project_dir" "$runtime_dir" "$channel_log" || true
+        done
+      last_line_count=$current_count
+    fi
+
+    # External push watcher — check if origin/main advanced without us
+    if [ -f "$DAEMON_LAST_TIP" ]; then
+      local our_tip
+      our_tip=$(cat "$DAEMON_LAST_TIP" 2>/dev/null || echo "")
+      local remote_tip
+      remote_tip=$(cd "$project_dir" && git rev-parse origin/main 2>/dev/null || \
+                   cd "$project_dir" && git rev-parse origin/master 2>/dev/null || echo "")
+      if [ -n "$our_tip" ] && [ -n "$remote_tip" ] && [ "$our_tip" != "$remote_tip" ]; then
+        # Check if remote is ahead
+        local ahead
+        ahead=$(cd "$project_dir" && git rev-list "$our_tip".."$remote_tip" --count 2>/dev/null || echo 0)
+        if [ "$ahead" -gt 0 ]; then
+          warn "EXTERNAL PUSH detected: origin advanced $ahead commit(s) beyond daemon's last tip"
+          channel_append "$channel_log" "NOTE" "external push detected: origin $ahead commit(s) ahead"
+        fi
+      fi
+    fi
+  done
+}
+
+# ── commands ───────────────────────────────────────────────────────────────────
+
+cmd_start() {
+  local project_dir="${1:?brain-daemon start <project-dir> [--runtime <path>] [--log <path>]}"
+  local runtime_dir="-"
+  local channel_log="/tmp/brain-daemon.log"
+
+  shift || true
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --runtime) runtime_dir="${2:?--runtime requires a path}"; shift 2 ;;
+      --log)     channel_log="${2:?--log requires a path}"; shift 2 ;;
+      *)         err "unknown flag: $1"; exit 2 ;;
+    esac
+  done
+
+  # Validate project dir
+  if [ ! -d "$project_dir" ]; then
+    err "project dir does not exist: $project_dir"
+    exit 1
+  fi
+  if [ ! -d "$project_dir/.git" ]; then
+    err "project dir is not a git repo: $project_dir"
+    exit 1
+  fi
+
+  # Check for existing daemon
+  if [ -f "$DAEMON_PID_FILE" ]; then
+    local old_pid
+    old_pid=$(cat "$DAEMON_PID_FILE")
+    if kill -0 "$old_pid" 2>/dev/null; then
+      err "daemon already running (pid $old_pid) — stop it first"
+      exit 1
+    fi
+    rm -f "$DAEMON_PID_FILE"
+  fi
+
+  # Resolve absolute paths
+  project_dir=$(cd "$project_dir" && pwd)
+  [ "$runtime_dir" != "-" ] && [ -d "$runtime_dir" ] && runtime_dir=$(cd "$runtime_dir" && pwd)
+
+  # Create channel log
+  touch "$channel_log"
+
+  # Write state
+  mkdir -p "$DAEMON_STATE_DIR"
+  write_state "$project_dir" "$runtime_dir" "$channel_log" "true"
+
+  # Daemonize
+  info "starting daemon (pid $$)..."
+  echo $$ > "$DAEMON_PID_FILE"
+
+  # Trap for clean shutdown
+  trap 'ok "shutting down..."; rm -f "$DAEMON_PID_FILE"; update_state_field "running" "False"; exit 0' INT TERM
+
+  daemon_loop "$project_dir" "$runtime_dir" "$channel_log"
+}
+
+cmd_stop() {
+  if [ ! -f "$DAEMON_PID_FILE" ]; then
+    warn "no daemon running"
+    exit 0
+  fi
+
+  local pid
+  pid=$(cat "$DAEMON_PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    info "stopping daemon (pid $pid)..."
+    kill "$pid"
+    rm -f "$DAEMON_PID_FILE"
+    update_state_field "running" "False"
+    ok "daemon stopped"
+  else
+    warn "daemon pid $pid not running — cleaning up"
+    rm -f "$DAEMON_PID_FILE"
+    update_state_field "running" "False"
+  fi
+}
+
+cmd_status() {
+  if [ ! -f "$DAEMON_STATE_FILE" ]; then
+    echo "no daemon state found"
+    exit 0
+  fi
+
+  python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f:
+    s = json.load(f)
+running = s.get('running', False)
+print(f\"Daemon:      {'RUNNING (pid ' + str(s.get('pid', '?')) + ')' if running else 'STOPPED'}\")
+print(f\"Project:     {s.get('project_dir', '?')}\")
+print(f\"Runtime:     {s.get('runtime_dir', '-')}\")
+print(f\"Channel:     {s.get('channel_log', '?')}\")
+print(f\"Commits:     {s.get('commits', 0)}\")
+print(f\"Last commit: {s.get('last_commit', 'none')}\")
+claims = s.get('claims', {})
+if claims:
+    print(f\"Claims:      {len(claims)} active\")
+    for w, c in claims.items():
+        print(f\"  {w}: slice={c.get('slice','?')} paths={c.get('paths','?')}\")
+else:
+    print('Claims:      none')
+"
+
+  # PID check
+  if [ -f "$DAEMON_PID_FILE" ]; then
+    local pid
+    pid=$(cat "$DAEMON_PID_FILE")
+    if ! kill -0 "$pid" 2>/dev/null; then
+      warn "daemon pid $pid is stale — process not running"
+    fi
+  fi
+}
+
+cmd_tail() {
+  local log
+  if [ -f "$DAEMON_STATE_FILE" ]; then
+    log=$(python3 -c "
+import json
+with open('$DAEMON_STATE_FILE') as f: s = json.load(f)
+print(s.get('channel_log', '/tmp/brain-daemon.log'))
+")
+  else
+    log="/tmp/brain-daemon.log"
+  fi
+
+  if [ ! -f "$log" ]; then
+    err "channel log not found: $log"
+    exit 1
+  fi
+
+  info "tailing $log (Ctrl-C to stop)"
+  tail -f "$log"
+}
+
+# ── dispatch ───────────────────────────────────────────────────────────────────
+
+case "${1:-help}" in
+  start)  shift; cmd_start "$@" ;;
+  stop)   cmd_stop ;;
+  status) cmd_status ;;
+  tail)   cmd_tail ;;
+  --help|-h|help)
+    grep '^#' "$0" | head -20 | sed 's/^# \?//'
+    exit 0
+    ;;
+  *)
+    err "unknown command: $1"
+    echo "Usage: brain-daemon {start|stop|status|tail}" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# brain-backup — weekly VantaBrain DB snapshot committed to the repo.
+#
+# Flow:
+#   1. node web/tools/backup.js        (dump all tables → backups/vantabrain-YYYY-MM-DD.sql.gz)
+#   2. rotate out older backups (keeps last 12 weeks by default)
+#   3. git add backups/ + commit + push  (only if there are changes)
+#
+# Exits 0 on success. Intended to run weekly via cron/launchd.
+#
+# Usage:
+#   brain-backup                 # full backup + commit
+#   brain-backup --dry-run       # just show what would be dumped
+#   brain-backup --no-commit     # dump + rotate but don't touch git
+#   brain-backup --keep 24       # keep 24 weeks instead of 12
+
+set -u
+
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+DRY_RUN=false
+NO_COMMIT=false
+KEEP=12
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=true ;;
+    --no-commit) NO_COMMIT=true ;;
+    --keep) shift; KEEP="${1:-12}" ;;
+    --help|-h)
+      grep '^#' "$0" | head -20 | sed 's/^# \?//'
+      exit 0
+      ;;
+    *)
+      echo "brain-backup: unknown arg: $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+cd "$BRAIN_HOME" || { echo "brain-backup: $BRAIN_HOME not found" >&2; exit 1; }
+
+if [ ! -f "web/tools/backup.js" ]; then
+  echo "brain-backup: web/tools/backup.js missing — aborting" >&2
+  exit 1
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "brain-backup: node not on PATH — aborting" >&2
+  exit 1
+fi
+
+# ── run the dump ────────────────────────────────────────────────────────────
+NODE_ARGS=("--keep" "$KEEP")
+if [ "$DRY_RUN" = "true" ]; then
+  NODE_ARGS+=("--dry-run")
+fi
+
+(cd web && node tools/backup.js "${NODE_ARGS[@]}")
+RC=$?
+if [ $RC -ne 0 ]; then
+  echo "brain-backup: dump failed (exit $RC)" >&2
+  exit $RC
+fi
+
+if [ "$DRY_RUN" = "true" ] || [ "$NO_COMMIT" = "true" ]; then
+  exit 0
+fi
+
+# ── commit + push ───────────────────────────────────────────────────────────
+# Only proceed if this is a git repo
+if [ ! -d .git ]; then
+  echo "brain-backup: $BRAIN_HOME is not a git repo — dump kept, not committed" >&2
+  exit 0
+fi
+
+# Stage just the backups directory (not anything else the session may have touched)
+git add backups/ 2>/dev/null
+
+# Skip if nothing changed (e.g. re-run same day)
+if git diff --cached --quiet -- backups/; then
+  echo "brain-backup: no changes under backups/ — nothing to commit" >&2
+  exit 0
+fi
+
+STAMP=$(date +%Y-%m-%d)
+ROWS=$(jq -r '.total_rows // "?"' backups/latest.json 2>/dev/null || echo "?")
+SIZE_KB=$(jq -r '(.size_bytes // 0) / 1024 | floor' backups/latest.json 2>/dev/null || echo "?")
+
+MSG="chore(backup): weekly DB snapshot $STAMP ($ROWS rows, ${SIZE_KB}KB)"
+
+if git commit -m "$MSG" >/dev/null 2>&1; then
+  echo "brain-backup: committed $MSG" >&2
+else
+  echo "brain-backup: git commit failed" >&2
+  exit 1
+fi
+
+# Push in background — don't block if network is slow
+if git push origin HEAD >/dev/null 2>&1 &
+then
+  PUSH_PID=$!
+  # give it 30s, then let it keep running in background
+  (sleep 30 && kill -0 $PUSH_PID 2>/dev/null && echo "brain-backup: push still running in background (pid $PUSH_PID)" >&2) &
+fi
+
+echo "brain-backup: done" >&2
+exit 0

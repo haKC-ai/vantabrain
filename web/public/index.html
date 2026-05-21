@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VantaBrain Dashboard</title>
+  <link rel="stylesheet" href="style.css?v=4.9.0">
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-left">
+      <span class="logo">&#10043; VantaBrain</span>
+      <span class="version">v3.2.0</span>
+    </div>
+    <div class="topbar-center">
+      <button class="btn btn-auto" id="btn-auto" onclick="doAutoSync()">&#10043; Auto Sync</button>
+      <button class="btn" id="btn-scan" onclick="doScan()">Scan</button>
+      <button class="btn" id="btn-enroll" onclick="doEnroll()">Enroll All</button>
+      <button class="btn" id="btn-live-start" onclick="doLiveStart()">Start Sync</button>
+      <button class="btn" id="btn-live-stop" onclick="doLiveStop()">Stop Sync</button>
+      <button class="btn btn-unenroll" id="btn-kill" onclick="doKillRogues()">Kill Rogues</button>
+      <button class="btn" id="btn-chat" onclick="toggleOverlay('chat')">&#9656; Chat</button>
+      <button class="btn" id="btn-log" onclick="toggleOverlay('log')">&#9776; Log</button>
+    </div>
+    <div class="topbar-right">
+      <div id="layout-picker" style="display:flex;gap:2px"></div>
+      <div id="machines-badge"></div>
+      <div id="daemon-badge"></div>
+    </div>
+  </div>
+
+  <div id="overlay-chat" class="overlay-bar" style="display:none"></div>
+  <div id="overlay-log" class="overlay-bar" style="display:none"></div>
+  <div id="overlay-full" class="overlay-full" style="display:none"></div>
+  <div id="status-bar"></div>
+  <div id="hidden-bar"></div>
+  <div id="dashboard" class="grid-layout"></div>
+
+  <div class="footer-hint">
+    <kbd>R</kbd> refresh &middot; <kbd>Esc</kbd> close panel &middot; auto-refresh 30s
+  </div>
+
+  <script src="app.js?v=4.9.0"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[Unit]
+Description=micromanage session sweeper daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace the placeholders below before enabling this unit:
+#   - User: the OS user that should run the daemon
+#   - WorkingDirectory: the absolute path to the cloned micromanage repo
+#   - ExecStart: the absolute path to the venv python inside that clone
+User=changeme
+WorkingDirectory=/opt/micromanage
+ExecStart=/opt/micromanage/.venv/bin/python -m micromanage.daemon.sweeper
+Restart=on-failure
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=micromanage-sweeper
+
+[Install]
+WantedBy=multi-user.target

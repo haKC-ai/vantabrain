@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# brain-hook-notification — Claude Code Notification hook bridge.
+#
+# Reads the hook JSON payload from stdin and forwards it to the local
+# VantaBrain MCP via a one-shot Node invocation. Deliberately tiny: no
+# state, no logging beyond stderr on error.
+
+set -euo pipefail
+
+NODE_BIN="${NODE_BIN:-node}"
+BRAIN_MCP_DIR="${BRAIN_MCP_DIR:-$HOME/VantaBrain/mcp}"
+
+if [ ! -d "$BRAIN_MCP_DIR" ]; then
+  echo "brain-hook-notification: BRAIN_MCP_DIR not found at $BRAIN_MCP_DIR" >&2
+  exit 0  # never block Claude Code
+fi
+
+# Read payload from stdin, pipe it into node. Payload is NEVER interpolated
+# into the shell or the JS program text. The node script reads stdin and the
+# BRAIN_MCP_DIR env var — both opaque to the shell.
+BRAIN_MCP_DIR="$BRAIN_MCP_DIR" "$NODE_BIN" --input-type=module -e '
+  const dir = process.env.BRAIN_MCP_DIR;
+  const url = new URL("modules/notification.js", "file://" + dir + "/").href;
+  import(url).then(async (m) => {
+    try {
+      let raw = "";
+      for await (const chunk of process.stdin) raw += chunk;
+      const payload = JSON.parse(raw || "{}");
+      const r = await m.handleNotification(payload);
+      process.stderr.write(JSON.stringify(r) + "\n");
+    } catch (e) {
+      process.stderr.write("brain-hook-notification error: " + e.message + "\n");
+    }
+  });
+' || true

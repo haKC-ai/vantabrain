@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# context-patrol — monitors active session JSONL for context bloat
+# Called by brain-hook-micromanage on UserPromptSubmit (every 10th prompt)
+# Outputs JSON warning if session is bloated, empty otherwise.
+#
+# Checks:
+#   1. Session JSONL file size vs threshold
+#   2. Number/size of base64 images in context
+#   3. Large tool results that could be summarized
+#
+# Usage: echo '{"session_file":"/path/to.jsonl"}' | context-patrol
+#   or:  context-patrol /path/to.jsonl
+
+set -euo pipefail
+
+JSONL_FILE="${1:-}"
+if [ -z "$JSONL_FILE" ]; then
+  INPUT=$(cat 2>/dev/null || true)
+  JSONL_FILE=$(echo "$INPUT" | jq -r '.session_file // empty' 2>/dev/null || true)
+fi
+
+if [ -z "$JSONL_FILE" ] || [ ! -f "$JSONL_FILE" ]; then
+  exit 0
+fi
+
+python3 - "$JSONL_FILE" <<'PYEOF'
+import json
+import sys
+import os
+
+jsonl_file = sys.argv[1]
+file_size = os.path.getsize(jsonl_file)
+
+# Thresholds
+WARN_SIZE_MB = 2
+CRIT_SIZE_MB = 5
+IMAGE_WARN_COUNT = 2
+IMAGE_WARN_BYTES = 100_000
+
+warnings = []
+image_count = 0
+image_bytes = 0
+large_tool_results = 0
+total_lines = 0
+
+try:
+    with open(jsonl_file) as f:
+        for line in f:
+            total_lines += 1
+            sz = len(line)
+
+            if '"type":"image"' in line or '"type": "image"' in line:
+                image_count += 1
+                image_bytes += sz
+
+            if sz > 50_000 and ('tool_result' in line[:200] or 'tool_use' in line[:200]):
+                large_tool_results += 1
+except Exception:
+    pass
+
+size_mb = file_size / 1024 / 1024
+
+if image_count >= IMAGE_WARN_COUNT or image_bytes > IMAGE_WARN_BYTES:
+    warnings.append(
+        f"🖼 {image_count} image(s) in context ({image_bytes/1024:.0f}KB). "
+        "Images can't be compressed by hooks. Avoid sending more screenshots — "
+        "describe what you need instead of showing it."
+    )
+
+if size_mb > CRIT_SIZE_MB:
+    warnings.append(
+        f"🔴 Session JSONL is {size_mb:.1f}MB (critical). "
+        "Consider /compact or starting a new session."
+    )
+elif size_mb > WARN_SIZE_MB:
+    warnings.append(
+        f"🟡 Session JSONL is {size_mb:.1f}MB (warning). "
+        "Context getting heavy — avoid large file reads, use targeted line ranges."
+    )
+
+if large_tool_results > 10:
+    warnings.append(
+        f"📄 {large_tool_results} large tool results (>50KB each). "
+        "Use targeted reads (offset/limit) instead of full file reads."
+    )
+
+if warnings:
+    result = {
+        "warnings": warnings,
+        "stats": {
+            "file_size_mb": round(size_mb, 1),
+            "images": image_count,
+            "image_bytes": image_bytes,
+            "large_tool_results": large_tool_results,
+            "total_lines": total_lines,
+        }
+    }
+    print(json.dumps(result))
+PYEOF

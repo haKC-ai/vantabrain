@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""render-banner — emit the VantaBrain session-start banner with live values.
+
+Reads $VB_CWD (defaults to cwd) and pulls live state for KERNEL/VAULT/SYNC/GIT/
+PLUGINS/AGENTS/SESSION/SECURITY/STATUS, then renders the wu.txt-style banner
+(hooded figure on the left, NFO scroll + field block on the right) and prints
+to stdout. Used by brain-hook-session on SessionStart.
+"""
+import json
+import os
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+VAULT = Path(os.path.expanduser("~/VantaBrain"))
+CWD = Path(os.environ.get("VB_CWD") or os.getcwd())
+SETTINGS = Path(os.path.expanduser("~/.claude/settings.json"))
+
+
+def sh(cmd, cwd=None):
+    try:
+        return subprocess.check_output(
+            cmd, shell=True, cwd=cwd, text=True, stderr=subprocess.DEVNULL, timeout=2
+        ).strip()
+    except Exception:
+        return ""
+
+
+# ── live values ───────────────────────────────────────────────────────────────
+notes = sum(1 for _ in VAULT.rglob("*.md")) if VAULT.exists() else 0
+vault_dirty = sh("git status --porcelain", cwd=str(VAULT)) if VAULT.exists() else ""
+vault_sync = "ok" if not vault_dirty else "dirty"
+
+git_branch = sh("git branch --show-current", cwd=str(CWD)) or "—"
+git_dirty = sh("git status --porcelain", cwd=str(CWD))
+git_status = "clean" if not git_dirty else "dirty"
+
+plugins = 0
+settings = {}
+try:
+    settings = json.loads(SETTINGS.read_text())
+    plugins = len(settings.get("enabledPlugins") or [])
+except Exception:
+    pass
+
+# ── key Claude Code settings (for the bottom status line) ────────────────────
+def _short_model(m):
+    if not m:
+        return "?"
+    # claude-opus-4-6 → opus-4.6, claude-sonnet-4-6 → sonnet-4.6, claude-haiku-4-5-* → haiku-4.5
+    parts = m.replace("claude-", "").split("-")
+    if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+        return f"{parts[0]}-{parts[1]}.{parts[2]}"
+    return m.replace("claude-", "")
+
+perms_mode = (settings.get("permissions") or {}).get("defaultMode") or "ask"
+perms_short = "bypass" if perms_mode == "bypassPermissions" else (
+    "accept" if perms_mode == "acceptEdits" else perms_mode)
+model_short = _short_model(settings.get("model"))
+effort = settings.get("effortLevel") or "default"
+env = (settings.get("env") or {})
+teams = "on" if str(env.get("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "")) == "1" else "off"
+# autoCompactWindow is the real Claude Code setting (min 100k, max 1M tokens).
+# 1000000 effectively disables auto-compact (model runs out of context first).
+# Env var CLAUDE_CODE_AUTO_COMPACT_WINDOW overrides the settings.json value.
+_acw = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or settings.get("autoCompactWindow")
+if _acw is None:
+    autocompact = "default"
+else:
+    try:
+        _n = int(_acw)
+        if _n >= 1_000_000:
+            autocompact = "off(1M)"
+        elif _n >= 1_000:
+            autocompact = f"{_n // 1000}k"
+        else:
+            autocompact = str(_n)
+    except (TypeError, ValueError):
+        autocompact = str(_acw)
+hooks_count = len(settings.get("hooks") or {})
+mcp_count = len((settings.get("mcpServers") or {}))
+
+STATUS_FLAGS = (
+    f"perms:{perms_short} · model:{model_short} · effort:{effort} · "
+    f"teams:{teams} · compact:{autocompact} · hooks:{hooks_count} · mcp:{mcp_count}"
+)
+
+agents_dir = Path(os.path.expanduser("~/.claude/agents"))
+agents = (
+    sum(1 for _ in agents_dir.glob("*.md")) if agents_dir.exists() else 0
+)
+
+session_date = date.today().isoformat()
+
+# ── art (18 lines, hard-padded to 50 cols) ───────────────────────────────────
+_ART_RAW = [
+    "▒▓▓▓▓▓▓▓▓▓▓█▓          ▓▓▒░   ░▒▓▓▓▒    ░░░",
+    " ▓▓▓▓▓▓▓▓▓▓▓▓░        ░▒        ░▓▓     ░░░",
+    " ▒█▓▓▓▓▓█▓▓▓▓▓         ░       ░ ▓░     ░░",
+    "  ▓▓▓▓▓▓▓▓▓▓▓▓▒        ░       ░░▓             ░░",
+    "  ░▓▓▓█▓▓▓█▓▓▓▓▒    ░       ░  ░  ░  ░        ░░░░",
+    "   ▓▓▓▓█▓▓▓▓▓▓▓▓   ░░   ░  ░    ░░░░░░░         ░",
+    "   ░▓▓▓▓▓▓▓▓▓▓▓░                ░     ░",
+    "    ▒▓▓▓▓▓▓▓▓▓░   ░            ░▒░░░░ ░",
+    "     ▓▓▓▓▓▓▓▓▒  ░░     ░     ░ ░▒  ░░ ░       ░░░░",
+    "     ░▓▓█▓█▓▓▒  ░░    ░  ░     ░▒  ░░ ░        ░░░",
+    "      ▒▓▓▓▓▓▓▓░          ░     ░▒░░░░ ░",
+    "       ▓█▓█▓▓▓▓░               ░░     ░",
+    "       ░▓██▓▓▓▓▓▓▓░   ░        ░░ ░░░░░        ░░",
+    "        ▓▓█▓▓▓▓▓▓▒   ░░    ░   ░  ░  ░        ░░░░",
+    "         ▓█▓█▓█▓▓▓▒       ░  ░  ░              ░░",
+    "         ░██▓█▓▓▓▓▓▓░        ░ ░░        ░",
+    "          ▒▓▓▓▓▓▓▓▓▓▓▓▓▓░      ░        ░▒░",
+    "           ▓█████▓▓▓▓▓▓▓▒               ▒▒░",
+]
+ART = [line.rstrip().ljust(50) for line in _ART_RAW]
+
+# ── right column: NFO scroll header (lines 1-9, exact wu.txt offsets) ────────
+RIGHT_TOP = [
+    " " * 39 + "/\\",
+    " " * 6 + "_ __ _______________________    /  \\__ _ _",
+    " " * 6 + "__ __ __ ___________________  \\/ /\\____ ___",
+    " " * 8 + "| single source of truth.  \\  /         |",
+    " " * 8 + "|                           \\/          |",
+    " " * 8 + "|    P R O T E C T Y A C O N T E X T    |",
+    " " * 8 + "| ───── ▓ signed, /dev/CØR.23: ▓ ─────  |",
+    " " * 8 + "|      \"nano > vim. come fite us.\"      |",
+    " " * 8 + "|*~'`^`'~*-,._.,-*~'`^`'~*-,._.,-*~'`^'~|",
+]
+
+# ── field block (lines 10-18) ─────────────────────────────────────────────────
+# Each line: "           LABEL" + dots + " VALUE", total inner width = 41 cols
+# (so right column matches wu.txt's spacing of "           KERNEL...loaded")
+LEAD = " " * 11
+INNER = 36  # label + dots + value, matches wu.txt exactly
+
+
+def field(label, value):
+    dots = INNER - len(label) - len(value)
+    return f"{LEAD}{label}{'.' * max(1, dots)}{value}"
+
+
+fields = [
+    ("KERNEL", "loaded"),
+    ("VAULT", "~/VantaBrain"),
+    ("SYNC", f"{vault_sync} · {notes} nts"),
+    ("GIT", f"{git_branch}·{git_status}"),
+    ("PLUGINS", f"{plugins} active"),
+    ("AGENTS", f"{agents} online"),
+    ("SESSION", f"[{session_date}]"),
+    ("SECURITY", "[AUDITOR ARMED]"),
+    ("STATUS", "▓▒░ ONLINE"),
+]
+
+right = RIGHT_TOP + [field(l, v) for l, v in fields]
+
+assert len(right) == len(ART) == 18
+
+for a, r in zip(ART, right):
+    print(a + r)
+
+print(LEAD + "VANTABRAIN // " + CWD.name + "  ·  " + STATUS_FLAGS)

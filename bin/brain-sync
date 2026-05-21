@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# brain-sync — manual commit + push of the VantaBrain vault.
+#
+# Stages all changes, commits with a timestamped message, and pushes.
+# Safe to run repeatedly — exits cleanly if nothing changed.
+#
+# Usage:
+#   brain-sync                 # auto-message
+#   brain-sync "my message"    # custom commit message
+
+set -u
+
+BRAIN_HOME="${BRAIN_HOME:-$HOME/VantaBrain}"
+
+cd "$BRAIN_HOME" || { echo "brain-sync: $BRAIN_HOME not found" >&2; exit 1; }
+
+if [ ! -d .git ]; then
+  echo "brain-sync: $BRAIN_HOME is not a git repo" >&2
+  exit 1
+fi
+
+# Pull first to avoid conflicts
+git pull --rebase --autostash --quiet 2>/dev/null || true
+
+# Stage everything
+git add -A 2>/dev/null
+
+# Check if there's anything to commit
+if git diff --cached --quiet; then
+  echo "brain-sync: vault is clean — nothing to commit" >&2
+  exit 0
+fi
+
+# Build commit message
+STAMP=$(date +%Y-%m-%dT%H:%M:%S)
+MACHINE=$(hostname -s 2>/dev/null || hostname)
+
+if [ $# -gt 0 ]; then
+  MSG="$1"
+else
+  # Count what changed
+  ADDED=$(git diff --cached --numstat | wc -l | tr -d ' ')
+  MSG="chore(sync): manual vault sync [$MACHINE] ($ADDED file(s) at $STAMP)"
+fi
+
+if git commit -m "$MSG" --quiet 2>/dev/null; then
+  echo "brain-sync: committed — $MSG" >&2
+else
+  echo "brain-sync: commit failed" >&2
+  exit 1
+fi
+
+# Push
+if git push --quiet 2>/dev/null; then
+  echo "brain-sync: pushed to origin" >&2
+else
+  echo "brain-sync: push failed — commit is local only" >&2
+  exit 1
+fi
+
+exit 0

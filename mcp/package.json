@@ -1,0 +1,19 @@
+{
+  "name": "obsidian-brain-mcp",
+  "version": "3.0.0",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "migrate": "node migrate.js",
+    "migrate:router": "node migrate-router.js",
+    "backfill": "node backfill.js",
+    "test": "node --test test/",
+    "test:integration": "node --test test/integration/",
+    "compress:validate": "node --test compress.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "pg": "8.13.1"
+  }
+}
